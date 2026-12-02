@@ -11,7 +11,7 @@ creation lives in ``services/obsidian_vault_service.py``.
 Non-negotiables carried by these contracts (spec P15.1):
 
 - vault root is configurable through ``OBSIDIAN_VAULT_PATH`` (default
-  ``workspace/vault``);
+  ``A:\\obsidian\\dsh-vault``);
 - ``one_fact_one_file``: exactly one atomic fact per file
   (``05-memoire/facts/{entity}/{predicate}.md``);
 - ``wikilinks_required``: every generated note body carries Obsidian
@@ -37,7 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 # -- vault root & tree layout -------------------------------------------------
 
 VAULT_ROOT_ENV = "OBSIDIAN_VAULT_PATH"
-DEFAULT_VAULT_ROOT = Path("workspace") / "vault"
+DEFAULT_VAULT_ROOT = Path(r"A:\obsidian\dsh-vault")
 
 SYSTEM_DIR = "_system"
 CONTEXT_DIR = "01-contexte"

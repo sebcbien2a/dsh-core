@@ -231,7 +231,7 @@ def test_client_ledger_yucel_and_bank_mirror_counterparty(tmp_path):
     assert tuple(cell.value for cell in sheet[1]) == CLIENT_LEDGER_COLUMNS
     rows = [row for row in sheet.iter_rows(min_row=2, values_only=True)]
     assert any(row[1] == "FACTURE" and row[2] == "FA16406" for row in rows)
-    assert any(row[1] == "PAIEMENT" and row[9] == 2013.32 for row in rows)
+    assert any(row[1] == "PAIEMENT" and row[5] == 2013.32 for row in rows)
     workbook.close()
 
     master = MasterTableExporter(
@@ -299,7 +299,7 @@ def test_readable_arbitration_columns_are_prefilled_and_applied(
     line = store.get_line(TENANT, derive_document_id(digest))
     assert line is not None and line["status"] == "VALIDE"
     assert not (pending_dir / pdf.name).exists()
-    validated = tree.ged_dir("FACTURES_FOURNISSEURS")
+    validated = tree.category_dir(FolderState.VALIDE_PRET_FEC, DocumentCategory.FRAIS_GENERAUX)
     assert any(path.name == pdf.name for path in validated.glob("*.pdf"))
 
 
@@ -411,7 +411,7 @@ def test_readable_workbook_has_official_dropdowns_and_hidden_trace(tmp_path):
             ReadableRow(
                 sha256="a" * 64,
                 filename="SAAS.pdf",
-                supplier="FOURNISSEUR INCONNU",
+                supplier="OPENROUTER",
                 document_number="SAAS-1",
                 document_date=date(2026, 4, 2),
                 amount_ht=Decimal("100.00"),

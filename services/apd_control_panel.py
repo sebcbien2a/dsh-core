@@ -15,20 +15,10 @@ from typing import Any, Iterable, Mapping
 
 from schemas.accounting_choices import (
     CATEGORY_CHOICES,
-    DECISION_GROUPS,
-    DECISION_INTERNAL_CHOICES,
-    DECISION_SIMPLE_CHOICES,
     EXERCISE_CHOICES,
     PAYMENT_SOURCE_CHOICES,
-    SUBCATEGORY_CHOICES,
     as_dict,
     normalize_category,
-)
-from services.cockpit_decision_service import (
-    DECISION_GROUP_TARGETS,
-    INTERNAL_DECISION_TARGETS,
-    decision_menu_for,
-    full_decision_choices,
 )
 
 STAGE_LABELS: tuple[tuple[int, str, str], ...] = (
@@ -59,23 +49,14 @@ STATUS_FIELDS: tuple[tuple[str, str], ...] = (
     ("readable_workbook", "Classeur lisible"),
 )
 PENDING_FIELDS: tuple[tuple[str, str], ...] = (
-    ("date_piece", "Date"),
-    ("source", "Source"),
-    ("fichier_ref", "Fichier / Réf"),
-    ("fournisseur", "Fournisseur / Tiers"),
-    ("libelle", "Libellé / N° Pièce"),
-    ("montant_ttc", "Montant TTC (€)"),
+    ("filename", "Fichier"),
+    ("fournisseur", "Fournisseur"),
+    ("numero_piece", "N° pièce"),
+    ("montant_ttc", "Montant TTC"),
     ("raison", "Pourquoi en attente"),
     ("action", "Action attendue"),
 )
-PENDING_ARBITRATION_FIELDS: tuple[tuple[str, str], ...] = (
-    ("categorie", "Catégorie"),
-    ("sous_categorie", "Sous-Catégorie"),
-    ("exercice", "Exercice Année"),
-    ("source_paiement", "Source de paiement"),
-    ("decision", "Décision"),
-)
-PAGE_TITLE = "APD - Cockpit comptable P27"
+PAGE_TITLE = "APD - Cockpit comptable P25"
 
 
 def _cell(value: Any) -> str:
@@ -140,8 +121,8 @@ def render_pending_table(questions: Iterable[Mapping[str, Any]]) -> str:
         f"<th>{_cell(label)}</th>"
         for _, label in PENDING_FIELDS
     ) + (
-        "<th>Catégorie</th><th>Sous-Catégorie</th>"
-        "<th>Exercice</th><th>Source de paiement</th><th>Décision</th>"
+        "<th>Catégorie</th><th>Exercice</th>"
+        "<th>Source de paiement</th><th>Décision</th>"
     )
     body_rows: list[str] = []
     for index, question in enumerate(items, start=1):
@@ -153,54 +134,40 @@ def render_pending_table(questions: Iterable[Mapping[str, Any]]) -> str:
             f"categorie-{index}", CATEGORY_CHOICES, selected_category,
             role="category",
         )
-        subcategory_select = _select(
-            f"sous-categorie-{index}",
-            ["", *SUBCATEGORY_CHOICES],
-            question.get("sous_categorie") or "",
-            role="subcategory",
-        )
         exercise_select = _select(
-            f"exercice-{index}",
-            EXERCISE_CHOICES,
-            question.get("exercise_year") or "2026",
-            role="exercise",
-        )
-        source_default = question.get("source_paiement") or (
-            "LCR"
-            if str(question.get("source") or "").upper() == "BANQUE_OFX"
-            else "BANQUE_PRO"
+            f"exercice-{index}", EXERCISE_CHOICES, "2026", role="exercise"
         )
         source_select = _select(
             f"source-{index}",
             PAYMENT_SOURCE_CHOICES,
-            source_default,
+            "BANQUE_PRO",
             role="payment_source",
         )
         cells = "".join(
             f"<td>{_cell(question.get(key))}</td>"
             for key, _label in PENDING_FIELDS
         )
-        decision_choices = (
-            question.get("decision_choices") or DECISION_SIMPLE_CHOICES
-        )
-        decision_default = (
-            question.get("decision_default") or "VALIDE"
-        )
-        decision_select = _select(
-            f"decision-{index}",
-            decision_choices,
-            decision_default,
-            role="decision",
+        alias_choices = question.get("tier_alias_choices") or [
+            "CREER_NOUVEAU_FOURNISSEUR",
+            "CREER_NOUVEAU_CLIENT",
+            "RESTAURANTS_REPAS",
+            "PEAGES_AUTOROUTES",
+            "STATIONS_CARBURANT",
+        ]
+        alias_select = _select(
+            f"tier-alias-{index}",
+            ["", *alias_choices],
+            question.get("tier_alias_target") or "",
+            role="tier_alias",
         )
         body_rows.append(
             "<tr>"
             + cells
             + f"<td>{category_select}</td>"
-            + f"<td>{subcategory_select}</td>"
             + f"<td>{exercise_select}</td>"
             + f"<td>{source_select}</td>"
-            + f"<td>{decision_select} "
-            f'<button type="button" '
+            + f"<td>{alias_select}</td>"
+            + f'<td><button type="button" '
             f'onclick="validerPiece(\'{doc_id}\', this)">Valider</button></td>'
             + "</tr>"
         )
@@ -274,68 +241,27 @@ def dashboard_html(
     """Return the complete French HTML dashboard (stages 1-4 as buttons)."""
     if pending_questions is None:
         pending_questions = load_pending_questions()
-    pending_json = (
-        json.dumps(list(pending_questions), ensure_ascii=True, default=str)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
+    pending_json = json.dumps(
+        list(pending_questions), ensure_ascii=False, default=str
     )
     payload = as_dict()
-    payload["decision_simple"] = list(DECISION_SIMPLE_CHOICES)
-    payload["decision_groups"] = list(DECISION_GROUPS)
-    payload["decision_internal"] = list(DECISION_INTERNAL_CHOICES)
-    payload["decision_group_targets"] = {
-        key: {
-            "counterparty": value[0],
-            "category": value[1],
-            "subcategory": value[2],
-            "account": value[3],
-        }
-        for key, value in DECISION_GROUP_TARGETS.items()
-    }
-    payload["decision_internal_targets"] = {
-        key: {
-            "counterparty": value[0],
-            "category": value[1],
-            "subcategory": value[2],
-            "account": value[3],
-        }
-        for key, value in INTERNAL_DECISION_TARGETS.items()
-    }
     try:
         from services.tier_reference_service import TierReferenceService
 
-        reference = TierReferenceService().bootstrap(write_missing=False)
-        alias_targets = list(reference.alias_targets())
-        payload["tier_alias_targets"] = alias_targets
-        payload["decision_full"] = list(
-            full_decision_choices(reference)
+        payload["tier_alias_targets"] = list(
+            TierReferenceService().bootstrap(
+                write_missing=False
+            ).alias_targets()
         )
     except Exception:  # noqa: BLE001
-        alias_targets = [
+        payload["tier_alias_targets"] = [
             "CREER_NOUVEAU_FOURNISSEUR",
             "CREER_NOUVEAU_CLIENT",
             "RESTAURANTS_REPAS",
             "PEAGES_AUTOROUTES",
             "STATIONS_CARBURANT",
         ]
-        payload["tier_alias_targets"] = alias_targets
-        payload["decision_full"] = list(
-            dict.fromkeys(
-                (
-                    *DECISION_SIMPLE_CHOICES,
-                    *DECISION_GROUPS,
-                    *DECISION_INTERNAL_CHOICES,
-                    *alias_targets,
-                )
-            )
-        )
-    choices_json = (
-        json.dumps(payload, ensure_ascii=True)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
+    choices_json = json.dumps(payload, ensure_ascii=False)
     buttons = "\n".join(
         f'<button type="button" class="stage" data-stage="{number}" '
         f'title="{escape(hint)}">{escape(label)}</button>'
@@ -380,7 +306,6 @@ p.empty{{margin:0;color:var(--muted);font-style:italic}}
 <button type="button" class="secondary" id="status">Statut général</button>
 <button type="button" class="secondary" id="pending">Questions en attente</button>
 <button type="button" class="secondary" id="all">Tout exécuter</button>
-<button type="button" class="secondary" id="apply-excel">Appliquer mes modifications Excel (_A_COMPLETER &amp; REFERENTIEL_TIERS)</button>
 </div>
 <p id="state">Prêt.</p>
 </section>
@@ -409,15 +334,11 @@ function kvRows(object, labels) {{
 const STATUS_LABELS = {{tenant:'Dossier',year:'Exercice',pending_questions:'Questions en attente',pending:'Pièces en attente',validated:'Pièces validées',rejected:'Pièces rejetées',store_pending:'Écritures en attente',tenant_dir:'Répertoire de travail',export_dir:'Répertoire des classeurs',readable_workbook:'Classeur lisible'}};
 const STAGE_LABELS = {{stage:'Étape',name:'Nom',status:'Statut',processed:'Pièces traitées',validated:'Pièces validées',pending:'Questions en attente',moved:'Fichiers déplacés',imported_ofx:'Lignes OFX importées',reconciled:'Rapprochements'}};
 async function call(url) {{
-  state.textContent = 'Exécution en cours...';
+  state.textContent = 'Traitement en cours…';
   try {{
     const response = await fetch(url, {{method: 'POST'}});
     const payload = await response.json();
-    if (!response.ok) {{
-      state.textContent = 'Erreur : ' + (payload.message || payload.error || response.status);
-      return null;
-    }}
-    state.textContent = 'Terminé.';
+    state.textContent = response.ok ? 'Terminé.' : 'Erreur.';
     return payload;
   }} catch (error) {{
     state.textContent = 'Erreur réseau : ' + error;
@@ -450,101 +371,57 @@ async function showPending(initial) {{
   const rows = data.map(item => {{
     const doc = String(item.doc_id || '');
     const category = selectOptions('category', CHOICES.categorie, item.categorie);
-    const subcategory = selectOptions('subcategory', ['', ...CHOICES.sous_categorie], item.sous_categorie || '');
-    const exerciseDefault = item.exercise_year || '2026';
-    const sourceDefault = item.source_paiement || (String(item.source || '').toUpperCase() === 'BANQUE_OFX' ? 'LCR' : 'BANQUE_PRO');
-    const exercise = selectOptions('exercise', CHOICES.exercice_cible, exerciseDefault);
-    const source = selectOptions('payment_source', CHOICES.source_paiement, sourceDefault);
-    const decisionChoices = (item.decision_choices && item.decision_choices.length)
-      ? item.decision_choices
-      : (CHOICES.decision_simple || ['VALIDE', 'DEJA_PAYEE_2025', 'REPORTER_MOIS_SUIVANT', 'IMPAYEE']);
-    const currentDecision = (item.decision && String(item.decision).toUpperCase() !== 'EN_ATTENTE')
-      ? item.decision
-      : ((item.decision_default || 'VALIDE'));
-    const decision = selectOptions('decision', decisionChoices, currentDecision)
-      .replace('<select ', '<select onchange="applyDecisionDefaults(this)" ');
-    return '<tr data-doc-id="' + esc(doc) + '" data-decision-profile="' + esc(item.decision_profile || '') + '">' +
-      '<td>' + esc(item.date_piece) + '</td>' +
-      '<td>' + esc(item.source) + '</td>' +
-      '<td>' + esc(item.fichier_ref || item.filename) + '</td>' +
+    const exercise = selectOptions('exercise', CHOICES.exercice_cible, '2026');
+    const source = selectOptions('payment_source', CHOICES.source_paiement, 'BANQUE_PRO');
+    const alias = selectOptions('tier_alias', ['', ...(CHOICES.tier_alias_targets || [])], item.tier_alias_target || '');
+    return '<tr>' +
+      '<td>' + esc(item.filename) + '</td>' +
       '<td>' + esc(item.fournisseur) + '</td>' +
-      '<td>' + esc(item.libelle || item.numero_piece) + '</td>' +
+      '<td>' + esc(item.numero_piece) + '</td>' +
       '<td>' + esc(item.montant_ttc) + '</td>' +
       '<td>' + esc(item.raison) + '</td>' +
       '<td>' + esc(item.action) + '</td>' +
       '<td>' + category + '</td>' +
-      '<td>' + subcategory + '</td>' +
       '<td>' + exercise + '</td>' +
       '<td>' + source + '</td>' +
-      '<td>' + decision + ' <button type="button" data-action="validate">Valider</button></td>' +
+      '<td>' + alias + '</td>' +
+      '<td><button type="button" onclick="validerPiece(\'' + doc + '\', this)">Valider</button></td>' +
       '</tr>';
   }}).join('');
   document.getElementById('questions').innerHTML =
     '<h2>Questions en attente</h2>' +
     '<table class="data pending"><thead><tr>' +
-    '<th>Date</th><th>Source</th><th>Fichier / Réf</th>' +
-    '<th>Fournisseur / Tiers</th><th>Libellé / N° Pièce</th>' +
-    '<th>Montant TTC (€)</th><th>Pourquoi en attente</th><th>Action attendue</th>' +
-    '<th>Catégorie</th><th>Sous-Catégorie</th><th>Exercice Année</th>' +
-    '<th>Source de paiement</th><th>Décision</th>' +
+    '<th>Fichier</th><th>Fournisseur</th><th>N° pièce</th>' +
+    '<th>Montant TTC</th><th>Pourquoi en attente</th><th>Action attendue</th>' +
+    '<th>Catégorie</th><th>Exercice</th><th>Source de paiement</th><th>Décision</th>' +
     '</tr></thead><tbody>' + rows + '</tbody></table>';
-}}
-function decisionTarget(choice) {{
-  const token = String(choice || '').trim();
-  if (!token) return '';
-  if (token.indexOf('GROUPE:') === 0) return token;
-  if ((CHOICES.decision_internal || []).indexOf(token) >= 0) return token;
-  if ((CHOICES.tier_alias_targets || []).indexOf(token) >= 0) return token;
-  return '';
-}}
-function applyDecisionDefaults(select) {{
-  const mapping = (CHOICES.decision_group_targets || {{}})[select.value]
-    || (CHOICES.decision_internal_targets || {{}})[select.value];
-  if (!mapping) return;
-  const row = select.closest('tr');
-  if (!row) return;
-  const category = row.querySelector('select[data-role="category"]');
-  const subcategory = row.querySelector('select[data-role="subcategory"]');
-  if (category && mapping.category) category.value = mapping.category;
-  if (subcategory) subcategory.value = mapping.subcategory || '';
 }}
 async function validerPiece(docId, button) {{
   const row = button.closest('tr');
   const category = row.querySelector('select[data-role="category"]').value;
-  const subcategory = row.querySelector('select[data-role="subcategory"]')
-    ? row.querySelector('select[data-role="subcategory"]').value
-    : '';
   const exercise = row.querySelector('select[data-role="exercise"]').value;
   const source = row.querySelector('select[data-role="payment_source"]').value;
-  const decisionField = row.querySelector('select[data-role="decision"]');
-  const decision = decisionField && decisionField.value ? decisionField.value : 'VALIDE';
+  const alias = row.querySelector('select[data-role="tier_alias"]')
+    ? row.querySelector('select[data-role="tier_alias"]').value
+    : '';
   const response = await fetch('/api/decide', {{
     method: 'POST',
     headers: {{'Content-Type': 'application/json'}},
     body: JSON.stringify({{
       doc_id: docId,
-      decision: decision || 'VALIDE',
+      decision: 'VALIDE',
       category: category,
-      expense_subcategory: subcategory || null,
       fiscal_year_target: exercise,
       payment_source: source,
-      tier_alias_target: decisionTarget(decision)
+      tier_alias_target: alias
     }})
   }});
-  let payload = {{}};
-  try {{ payload = await response.json(); }} catch (error) {{}}
-  if (!response.ok) {{
-    state.textContent = 'Erreur lors de la validation : ' + (payload.message || payload.error || response.status);
-    return;
+  if (response.ok) {{
+    row.remove();
+    state.textContent = 'Pièce validée et enregistrée.';
+  }} else {{
+    state.textContent = 'Erreur lors de la validation.';
   }}
-  const status = String(payload.status || payload.decision || 'VALIDE').toUpperCase();
-  if (status === 'EN_ATTENTE') {{
-    if (decisionField) decisionField.value = decision;
-    state.textContent = 'Décision enregistrée : la ligne reste à suivre.';
-    return;
-  }}
-  row.remove();
-  state.textContent = 'Pièce validée et enregistrée (' + status + ').';
 }}
 async function runStage(number) {{
   document.querySelectorAll('button.stage').forEach(b => b.disabled = true);
@@ -571,48 +448,20 @@ async function runAll() {{
     table(['Étape','Nom','Statut','Pièces traitées','Validées','En attente','Rapprochements'],
       reports.map(r => [r.stage, r.name, r.status, r.processed, r.validated, r.pending, r.reconciled]));
 }}
-async function applyExcel() {{
-  state.textContent = 'Exécution en cours... Application de vos modifications Excel.';
-  try {{
-    const response = await fetch('/api/apply-excel', {{method: 'POST'}});
-    const payload = await response.json();
-    if (!response.ok) {{
-      state.textContent = 'Erreur : ' + (payload.message || payload.error || 'inconnue');
-      return;
-    }}
-    const merged = (payload.aliases_merged || []).join(', ') || 'aucun';
-    state.textContent =
-      'Modifications appliquées. Alias fusionnés : ' + merged +
-      ' ; décisions : ' + (payload.decisions_applied || 0) + '.';
-    await showPending();
-  }} catch (error) {{
-    state.textContent = 'Erreur réseau : ' + error;
-  }}
-}}
 document.querySelectorAll('button.stage').forEach(button => {{
   button.addEventListener('click', () => runStage(Number(button.dataset.stage)));
 }});
-document.getElementById('status').addEventListener('click', () => showStatus());
-document.getElementById('pending').addEventListener('click', () => showPending());
-document.getElementById('all').addEventListener('click', () => showAll());
-document.getElementById('apply-excel').addEventListener('click', () => applyExcel());
-document.addEventListener('click', (event) => {{
-  const button = event.target.closest('button[data-action="validate"]');
-  if (!button) return;
-  const row = button.closest('tr');
-  if (!row) return;
-  validerPiece(row.dataset.docId || '', button);
-}});
+document.getElementById('status').addEventListener('click', showStatus);
+document.getElementById('pending').addEventListener('click', showPending);
+document.getElementById('all').addEventListener('click', showAll);
 async function showAll() {{
   document.querySelectorAll('button.stage').forEach(b => b.disabled = true);
   await call('/api/run-all');
   document.querySelectorAll('button.stage').forEach(b => b.disabled = false);
   await Promise.all([showStatus(), showPending()]);
 }}
-if (window.INITIAL_PENDING && window.INITIAL_PENDING.length) {{
+if (window.INITIAL_PENDING) {{
   showPending(window.INITIAL_PENDING);
-}} else {{
-  showPending();
 }}
 </script>
 </body>

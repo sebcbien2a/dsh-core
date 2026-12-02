@@ -19,7 +19,7 @@ import shutil
 import tempfile
 import unicodedata
 from bisect import bisect_left
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date as date_cls
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -44,29 +44,15 @@ from schemas.folder_state_schema import (
     TvaDedupStatus,
     classify_marker,
     counterparty_account_for_payment_source,
-    expense_subcategory_folder_name,
     normalize_payment_source,
 )
 from services.folder_tree_service import ensure_tree
 from services.apd_evidence_rules import NON_ACCOUNTABLE_DOCUMENT_TYPES
-from services.bank_reconciliation_service import (
-    CLIENTS_ENCAISSEMENT_GROUPE,
-    MAX_SUBSET_SUM_PIECES,
-    VIREMENT_A_QUALIFIER,
-    bank_tier_defaults,
-    clean_bank_tier_name,
-    contains_client_invoice_reference,
-    is_invalid_tier_name,
-    is_remise_encaissement,
-)
 from services.accounting_memory_learning_service import (
     AccountingMemoryLearningService,
     normalize_counterparty_name,
 )
-from services.tier_reference_service import (
-    TierReferenceService,
-    is_client_invoice_reference,
-)
+from services.tier_reference_service import TierReferenceService
 from services.pdf_splitter_and_linker import (
     PIECE_LINK_HEADER,
     PURCHASES_SUBDIR,
@@ -88,9 +74,6 @@ from services.sqlite_accounting_store import (
 UTF8_BOM = "\ufeff"
 _LEARNED_MEMORY: AccountingMemoryLearningService | None = None
 _TIER_REFERENCE: TierReferenceService | None = None
-VAT_REGIME_AUTOLIQUIDATION_UE = "AUTOLIQUIDATION_UE_0%"
-VAT_REGIME_EXONERE = "EXONERE_0%"
-VAT_REGIME_DEFAULT = "TVA_20%"
 
 
 def _learned_memory() -> AccountingMemoryLearningService:
@@ -211,19 +194,6 @@ class CategorySummaryExportError(ValueError):
     def __init__(self, code: str, message: str = "") -> None:
         super().__init__(f"{code}: {message}" if message else code)
         self.code = code
-
-
-class PieceLink(str):
-    """Marker for an actual relative PDF link (never a plain text cell)."""
-
-
-class LocalPieceFormula(str):
-    """An absolute ``=HYPERLINK("A:\\...")`` formula for sub-folder workbooks.
-
-    Excel running on a OneDrive-synchronised folder rewrites ``../..`` native
-    links into ``https://d.docs.live.net/...`` URLs. The absolute formula keeps
-    the click on the local ``A:`` drive and opens Foxit directly.
-    """
 
 
 class CategoryLineStore(Protocol):
@@ -376,16 +346,6 @@ def _clean_piece_number(value: Any) -> str:
     return text
 
 
-_CARD_FACT_DATE = re.compile(r"\bFACT\s+(\d{6})\b", re.IGNORECASE)
-
-
-def _is_card_fact_date_token(candidate: str, text: str) -> bool:
-    """``CB Boxtal FACT 060326`` is a purchase date, never an invoice number."""
-    if not re.fullmatch(r"\d{6}", candidate or ""):
-        return False
-    return bool(_CARD_FACT_DATE.search(text or ""))
-
-
 def _piece_number_from_text(value: Any) -> str:
     """Extract a supplier piece number from a label or from metadata."""
     text = str(value or "").strip()
@@ -393,8 +353,7 @@ def _piece_number_from_text(value: Any) -> str:
         return ""
     candidate = _clean_piece_number(text)
     if candidate and not any(character.isspace() for character in candidate):
-        if not _is_card_fact_date_token(candidate, text):
-            return candidate
+        return candidate
     stem = re.sub(
         r"\.(?:pdf|jpe?g|png|tiff?|xml|xlsx?|csv)$",
         "",
@@ -404,11 +363,11 @@ def _piece_number_from_text(value: Any) -> str:
     for source in (text, stem):
         for match in _PIECE_HINT.finditer(source):
             candidate = _clean_piece_number(match.group(1))
-            if candidate and not _is_card_fact_date_token(candidate, source):
+            if candidate:
                 return candidate
         for match in _PIECE_TOKEN.finditer(source):
             candidate = _clean_piece_number(match.group(1))
-            if candidate and not _is_card_fact_date_token(candidate, source):
+            if candidate:
                 return candidate
     return ""
 
@@ -461,12 +420,9 @@ def _summary_record(row: dict[str, Any]) -> dict[str, Any]:
         tva = (ttc - ht).quantize(_CENT)
     if ttc is None and ht is not None and tva is not None:
         ttc = (ht + tva).quantize(_CENT)
-    operation_date = row.get("operation_date") or _date_from_references(row)
     return {
-        "date": operation_date,
-        "counterparty": _canonical_counterparty(
-            row.get("counterparty") or row.get("label") or ""
-        ),
+        "date": row.get("operation_date"),
+        "counterparty": row.get("counterparty") or row.get("label") or "",
         "invoice_id": _piece_reference(
             row, row.get("invoice_id") or row.get("line_id") or ""
         ),
@@ -475,11 +431,6 @@ def _summary_record(row: dict[str, Any]) -> dict[str, Any]:
         "tva": tva,
         "ttc": ttc,
         "status": row.get("raw_status") or row.get("status") or "",
-        "reconciliation_status": row.get("reconciliation_status") or "",
-        "reconciliation_date": row.get("reconciliation_date") or "",
-        "payment_date": row.get("payment_date") or "",
-        "operation_date": row.get("operation_date") or "",
-        "already_paid_on_invoice": row.get("already_paid_on_invoice") or "",
     }
 
 
@@ -493,30 +444,6 @@ def _date_cell(value: Any) -> Any:
         except ValueError:
             pass
     return _text(text)
-
-
-def _exercise_year_value(row: dict[str, Any], value: Any = None) -> str:
-    """Return the locked ``Exercice Année`` or the year of the piece date.
-
-    A November/December 2025 invoice paid in January/February 2026 keeps its
-    2025 exercise for the profit & loss, while the bank payment stays in 2026.
-    """
-    stored = str(row.get("exercise_year") or "").strip()
-    if stored:
-        return stored
-    candidate = value
-    if candidate in (None, ""):
-        candidate = (
-            row.get("operation_date")
-            or row.get("origin_document_date")
-            or row.get("reconciliation_date")
-        )
-    if isinstance(candidate, datetime):
-        return f"{candidate.year:04d}"
-    if isinstance(candidate, date_cls):
-        return f"{candidate.year:04d}"
-    match = re.search(r"\b(20\d{2})\b", str(candidate or ""))
-    return match.group(1) if match else ""
 
 
 def _resolve_export_dir(
@@ -576,176 +503,26 @@ def _display_length(value: Any) -> int:
     return len(str(value))
 
 
-def merge_pieces_folders(export_dir: str | os.PathLike[str]) -> int:
-    """Merge the legacy ``PIECES JOINTES`` folder into ``PIECES_JOINTES``."""
-    base = Path(export_dir)
-    spaced = base / "PIECES JOINTES"
-    underscored = base / "PIECES_JOINTES"
-    if not spaced.is_dir():
-        return 0
-    underscored.mkdir(parents=True, exist_ok=True)
-    moved = 0
-    for source in spaced.rglob("*"):
-        if not source.is_file():
-            continue
-        relative = source.relative_to(spaced)
-        target = underscored / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        index = 1
-        while target.exists():
-            target = underscored / relative.with_name(
-                f"{relative.stem}__{index}{relative.suffix}"
-            )
-            index += 1
-        shutil.move(str(source), str(target))
-        moved += 1
-    shutil.rmtree(spaced, ignore_errors=True)
-    return moved
-
-
 def _piece_side_for_row(row: dict[str, Any]) -> str:
-    if str(row.get("category") or "").upper() == DocumentCategory.VENTES_CLIENTS.value:
-        return SALES_SUBDIR
-    if contains_client_invoice_reference(
-        row.get("invoice_id"),
-        row.get("label"),
-        row.get("invoice_url"),
-        row.get("piece_pdf"),
-        row.get("counterparty"),
-    ):
-        return SALES_SUBDIR
-    return PURCHASES_SUBDIR
-
-
-def _resolve_relative_candidate(
-    workbook_path: Path, value: str
-) -> Path | None:
-    normalized = value.replace("\\", "/").strip()
-    if not normalized or normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
-        return None
-    bases: list[Path] = []
-    current = workbook_path.parent
-    for _ in range(5):
-        bases.append(current)
-        if current.parent == current:
-            break
-        current = current.parent
-    for base in bases:
-        candidate = Path(base) / normalized
-        if candidate.is_file():
-            return candidate.resolve()
-    return None
-
-
-def _pieces_root_for_workbook(workbook_path: Path) -> Path | None:
-    current = workbook_path.resolve().parent
-    for _ in range(6):
-        candidate = current / "PIECES_JOINTES"
-        if candidate.is_dir():
-            return candidate
-        if current.parent == current:
-            break
-        current = current.parent
-    return None
-
-
-def _local_piece_link(candidate: Path, workbook_path: Path) -> str:
-    """Return a clickable local link, never a OneDrive ``d.docs.live.net`` URL."""
-    relative = relative_link(candidate, Path(workbook_path).resolve())
-    if not relative.startswith("..") and not relative.startswith("/"):
-        return PieceLink(relative)
-    local_path = os.path.abspath(os.fspath(candidate)).replace("/", "\\")
-    display = Path(candidate).name.replace('"', "'")
-    return LocalPieceFormula(f'=HYPERLINK("{local_path}","{display}")')
-
-
-def _stored_piece_path(
-    workbook_path: Path, stored: str
-) -> Path | None:
-    """Resolve a stored GED / pieces path relative to the tenant tree."""
-    normalized = stored.replace("\\", "/").strip()
-    if not normalized:
-        return None
-    if _is_fake_bank_source_piece(normalized):
-        return None
-    if "PIECES_JOINTES/" in normalized:
-        relative = normalized.split("PIECES_JOINTES/", 1)[1].lstrip("/")
-        current = workbook_path.resolve().parent
-        for _ in range(6):
-            candidate = current / "PIECES_JOINTES" / relative
-            if candidate.is_file():
-                return candidate
-            current = current.parent
-    if "03_VALIDE_PRET_FEC/" in normalized:
-        relative = normalized.split("03_VALIDE_PRET_FEC/", 1)[1].lstrip("/")
-        current = workbook_path.resolve().parent
-        for _ in range(6):
-            candidate = current / "03_VALIDE_PRET_FEC" / relative
-            if candidate.is_file():
-                return candidate
-            current = current.parent
-    return None
-
-
-def _cover_piece_locally(
-    workbook_path: Path,
-    source: Path,
-    row: dict[str, Any],
-) -> Path:
-    """Copy one GED PDF into the workbook's direct ``PIECES_JOINTES`` child."""
-    pieces_root = _pieces_root_for_workbook(workbook_path)
-    if pieces_root is None:
-        pieces_root = Path(workbook_path).resolve().parent / "PIECES_JOINTES"
-    target = pieces_root / _piece_side_for_row(row) / source.name
-    if not target.is_file():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            shutil.copy2(source, target)
-        except OSError:
-            return source
-    return target
-
-
-def _is_fake_bank_source_piece(value: Any) -> bool:
-    """Return ``True`` for raw OFX statements masquerading as invoice PDFs.
-
-    P27-nonies - a purely bank line never carries a hyperlink towards
-    ``CAISSE_D_EPARGNE_SOURCE_OFX_*.pdf``. The statement is a technical
-    container, not a proof of expense.
-    """
-    normalized = str(value or "").replace("\\", "/").upper()
-    if not normalized:
-        return False
-    name = normalized.rsplit("/", 1)[-1]
-    return "SOURCE_OFX" in name or "CAISSE_D_EPARGNE_SOURCE_OFX" in name
+    category = str(row.get("category") or "").upper()
+    return SALES_SUBDIR if category == DocumentCategory.VENTES_CLIENTS.value else PURCHASES_SUBDIR
 
 
 def _piece_link_for_row(
     workbook_path: Path, row: dict[str, Any]
 ) -> str | None:
-    workbook = Path(workbook_path)
-    pieces_root = _pieces_root_for_workbook(workbook)
-    for value in (row.get("piece_pdf"), row.get("invoice_url")):
-        stored = str(value or "").strip()
-        if not stored or _is_fake_bank_source_piece(stored):
-            continue
+    stored = str(row.get("piece_pdf") or "").strip()
+    if stored:
         normalized = stored.replace("\\", "/")
-        marker = "PIECES_JOINTES/"
-        if marker in normalized:
-            relative = normalized.split(marker, 1)[1].lstrip("/")
-            if _is_fake_bank_source_piece(relative):
-                continue
-            if pieces_root is None:
-                pieces_root = workbook.resolve().parent / "PIECES_JOINTES"
-            candidate = pieces_root / relative
+        if normalized.startswith("PIECES_JOINTES/"):
+            candidate = workbook_path.parent / normalized
             if candidate.is_file():
-                return _local_piece_link(candidate.resolve(), workbook)
-        source = _stored_piece_path(workbook, normalized)
-        if source is not None:
-            covered = _cover_piece_locally(workbook, source, row)
-            return _local_piece_link(covered.resolve(), workbook)
-    if pieces_root is None:
-        pieces_root = workbook.resolve().parent / "PIECES_JOINTES"
+                return normalized
+        candidate = Path(stored)
+        if not candidate.is_absolute():
+            candidate = workbook_path.parent / candidate
+        if candidate.is_file():
+            return relative_link(candidate, workbook_path)
     number = str(
         row.get("invoice_id")
         or row.get("piece_number")
@@ -754,75 +531,32 @@ def _piece_link_for_row(
         or ""
     )
     found = find_piece_for_document(
-        pieces_root.parent, number, side=_piece_side_for_row(row)
+        workbook_path.parent, number, side=_piece_side_for_row(row)
     )
-    if found is None or _is_fake_bank_source_piece(found):
+    if found is None:
         return None
-    return _local_piece_link(Path(found).resolve(), workbook)
+    return relative_link(
+        Path(found).resolve(), Path(workbook_path).resolve()
+    )
 
 
-def _write_piece_link(
-    cell: Any, value: Any, display_text: Any = None
-) -> bool:
-    """Write a native local hyperlink (relative child or absolute formula).
-
-    The director confirmed that the native relative hyperlink used by
-    ``_A_COMPLETER.xlsx`` opens the PDF in the local reader (Foxit/Adobe),
-    while the ``CELL("filename")`` formula fails. Links are kept under
-    ``PIECES_JOINTES/`` (no ``..``) or use an absolute ``A:\\`` HYPERLINK
-    formula for workbooks stored in a sub-folder.
-    """
-    if isinstance(value, LocalPieceFormula):
-        cell.value = str(value)
-        cell.font = Font(color="0563C1", underline="single")
-        return True
+def _write_piece_link(cell: Any, value: Any) -> bool:
     if not isinstance(value, str) or not value.strip():
         return False
-    normalized = value.replace("\\", "/")
-    if _is_fake_bank_source_piece(normalized):
+    if not value.replace("\\", "/").startswith("PIECES_JOINTES/"):
         return False
-    if not isinstance(value, PieceLink) and not normalized.startswith(
-        "PIECES_JOINTES/"
-    ):
-        return False
-    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
-        return False
-    if normalized.startswith(".."):
-        return False
-    base = Path(normalized).name
-    suffix = Path(normalized).suffix.casefold()
-    gede = "/03_VALIDE_PRET_FEC/" in f"/{normalized}" or normalized.startswith(
-        "03_VALIDE_PRET_FEC/"
-    )
-    if suffix not in {".pdf", ".jpg", ".jpeg", ".png", ".xlsx"}:
-        return False
-    if not (
-        normalized.startswith("PIECES_JOINTES/")
-        or gede
-        or normalized.startswith("../")
-    ):
-        return False
-    cell.value = str(display_text or base)
-    cell.hyperlink = normalized
+    cell.value = value
+    cell.hyperlink = value
     cell.font = Font(color="0563C1", underline="single")
     return True
 
 
 def _payment_date_cell(row: dict[str, Any]) -> Any:
     status = str(row.get("reconciliation_status") or "").upper()
-    paid = status in {
-        "PAYEE_RAPPROCHEE",
-        "PAYE",
-        "PAYE_PRELEVE",
-        "SOLDEE",
-    } or str(
+    paid = status in {"PAYEE_RAPPROCHEE", "PAYE", "SOLDEE"} or str(
         row.get("already_paid_on_invoice") or ""
     ).strip() in {"1", "true", "oui"}
     if not paid:
-        if _is_bank_operation(row):
-            bank_date = _date_cell(row.get("operation_date"))
-            if bank_date != "":
-                return bank_date
         return "EN ATTENTE"
     raw = (
         row.get("reconciliation_date")
@@ -943,62 +677,6 @@ def _write_category_workbook(
     _atomic_save_workbook(workbook, output_path)
 
 
-def _category_display_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop a paid bank line when its invoice is already displayed.
-
-    The director wants one unified invoice + payment line per expense, never a
-    ``VALIDE`` invoice duplicated by a ``PENDING``/``PAYE`` OFX line carrying the
-    same TTC amount and third party (P27-quinquies).
-    """
-    rows = _dedupe_document_rows(rows)
-    document_keys: set[tuple[str, Decimal]] = set()
-    document_numbers: set[str] = set()
-    for row in rows:
-        if _is_bank_operation(row) or _is_technical_piece_row(row):
-            continue
-        record = _summary_record(row)
-        ttc = (record["ttc"] or Decimal("0.00")).quantize(_CENT)
-        if ttc == 0:
-            continue
-        document_keys.add((_fold(record["counterparty"]), abs(ttc)))
-        for value in (
-            _piece_number_from_row(row),
-            row.get("invoice_id"),
-            row.get("line_id"),
-        ):
-            text = _fold(value)
-            if text:
-                document_numbers.add(text)
-    kept: list[dict[str, Any]] = []
-    for row in rows:
-        if not _is_bank_operation(row) or _is_technical_piece_row(row):
-            kept.append(row)
-            continue
-        status = str(row.get("reconciliation_status") or "").upper()
-        if status not in _PAID_RECONCILIATION_STATUSES:
-            kept.append(row)
-            continue
-        record = _summary_record(row)
-        amount = abs((record["ttc"] or Decimal("0.00")).quantize(_CENT))
-        key = (_fold(record["counterparty"]), amount)
-        reference = _fold(
-            " ".join(
-                str(row.get(key_name) or "")
-                for key_name in (
-                    "invoice_id",
-                    "reconciliation_reference",
-                    "payment_reference",
-                )
-            )
-        )
-        if key in document_keys or any(
-            number and number in reference for number in document_numbers
-        ):
-            continue
-        kept.append(row)
-    return kept
-
-
 class CategorySummaryExporter:
     """Build the per-category analytic workbook from a durable line store."""
 
@@ -1036,17 +714,13 @@ class CategorySummaryExporter:
                 "INVALID_TENANT_ID", repr(tenant_id)
             ) from None
         selected = _as_category(category)
-        rows = _category_display_rows(
-            self._store.list_category_lines(tenant, selected)
-        )
+        rows = self._store.list_category_lines(tenant, selected)
         target = (
             Path(output_path)
             if output_path is not None
             else self._export_dir
             / tenant
-            / DEDICATED_CATEGORY_FILENAMES.get(
-                selected, f"SYNTHESE_{tenant}_{selected.value}.xlsx"
-            )
+            / f"SYNTHESE_{tenant}_{selected.value}.xlsx"
         )
         records = [_summary_record(row) for row in rows]
         for record, row in zip(records, rows):
@@ -1167,22 +841,27 @@ def export_category_overview(
 
 SUPPLIER_LEDGER_COLUMNS_LEGACY = (
     "Date",
-    "Exercice Année",
     "Type",
     "N° Pièce / Réf",
     "Libellé",
-    "Montant HT Pièce",
-    "Montant TVA Pièce",
-    "Régime TVA",
-    "Montant TTC Pièce",
-    "Débit Banque",
-    "Crédit Banque",
-    "Solde Restant Dû (€)",
+    "Débit",
+    "Crédit",
+    "Solde Cumulé",
     "Code Lettrage / Statut",
-    "Pièce(s) / Règlement(s) Rapproché(s)",
     PIECE_LINK_HEADER,
 )
-SUPPLIER_LEDGER_COLUMNS_P25 = SUPPLIER_LEDGER_COLUMNS_LEGACY
+SUPPLIER_LEDGER_COLUMNS_P25 = (
+    "Date",
+    "Type",
+    "N° Pièce / Réf",
+    "Libellé",
+    "Débit",
+    "Crédit",
+    "Solde Cumulé",
+    "Code Lettrage / Statut",
+    "Pièce(s) / Règlement(s) Rapproché(s) en face",
+    PIECE_LINK_HEADER,
+)
 SUPPLIER_LEDGER_COLUMNS = SUPPLIER_LEDGER_COLUMNS_LEGACY
 SUPPLIER_LEDGER_DIAGNOSTIC_COLUMNS = (
     "Paiement",
@@ -1204,10 +883,8 @@ SUPPLIER_LEDGER_TYPE_AVOIR_REMBOURSEMENT = "AVOIR_REMBOURSEMENT"
 SUPPLIER_LEDGER_MAX_COMBINATION_ITEMS = 30
 SUPPLIER_LEDGER_EQUILIBRIUM_FILL = "C6EFCE"
 SUPPLIER_LEDGER_DIAGNOSTIC_FILL = "FCE4D6"
-SUPPLIER_LEDGER_MIN_WIDTHS = (12, 12, 14, 24, 40, 14, 14, 20, 14, 14, 14, 18, 24, 30, 32)
-SUPPLIER_LEDGER_MIN_WIDTHS_P25 = SUPPLIER_LEDGER_MIN_WIDTHS
-LEDGER_BALANCE_NUMBER_FORMAT = '# ##0,00 €;[Red]-# ##0,00 €;"0,00 €"'
-LEDGER_BALANCE_ZERO_COLOR = "008000"
+SUPPLIER_LEDGER_MIN_WIDTHS = (12, 12, 24, 40, 14, 14, 16, 24, 32)
+SUPPLIER_LEDGER_MIN_WIDTHS_P25 = (12, 12, 24, 40, 14, 14, 16, 24, 30, 32)
 
 
 class SupplierLedgerExportError(ValueError):
@@ -1241,18 +918,10 @@ class SupplierLedgerEntry:
     supplier: str
     matched: bool
     matchable: bool
-    exercise_year: str = ""
     matched_pieces: str = ""
     payment_date: str = ""
     payment_method: str = ""
     piece_pdf: str = ""
-    invoice_url: str = ""
-    piece_ht: Decimal = Decimal("0.00")
-    piece_tva: Decimal = Decimal("0.00")
-    piece_ttc: Decimal = Decimal("0.00")
-    vat_regime: str = ""
-    bank_debit: Decimal = Decimal("0.00")
-    bank_credit: Decimal = Decimal("0.00")
 
     @property
     def signed_amount(self) -> Decimal:
@@ -1312,49 +981,6 @@ def _ledger_amount_ttc(row: dict[str, Any]) -> Decimal:
     return Decimal("0.00")
 
 
-def _is_paintcar_row(row: dict[str, Any]) -> bool:
-    text = _fold(
-        " ".join(
-            str(row.get(key) or "")
-            for key in ("counterparty", "supplier", "invoice_id", "label")
-        )
-    )
-    return (
-        "paintcar" in text
-        or "crisol" in text
-        or bool(re.search(r"\bila[a-z0-9]{3,}", text))
-    )
-
-
-def vat_regime_for_row(row: dict[str, Any]) -> str:
-    """Return the explicit VAT regime of one accounting piece."""
-    if _is_paintcar_row(row):
-        return VAT_REGIME_AUTOLIQUIDATION_UE
-    tva = _decimal(row.get("amount_tva"))
-    ht = _decimal(row.get("amount_ht"))
-    if tva is None or tva == 0:
-        return VAT_REGIME_EXONERE
-    if ht is not None and ht > 0:
-        rate = (tva / ht * Decimal("100")).quantize(Decimal("0.1"))
-        if rate == rate.to_integral():
-            rate = rate.to_integral()
-        return f"TVA_{rate}%"
-    return VAT_REGIME_DEFAULT
-
-
-def _piece_values(row: dict[str, Any]) -> tuple[Decimal, Decimal, Decimal]:
-    ht = _decimal(row.get("amount_ht")) or Decimal("0.00")
-    tva = _decimal(row.get("amount_tva")) or Decimal("0.00")
-    ttc = _ledger_amount_ttc(row)
-    if ht == 0 and tva != 0 and ttc != 0:
-        ht = (ttc - tva).quantize(_CENT)
-    if tva == 0 and ht != 0 and ttc != 0:
-        tva = (ttc - ht).quantize(_CENT)
-    if ttc == 0 and (ht or tva):
-        ttc = (ht + tva).quantize(_CENT)
-    return ht.quantize(_CENT), tva.quantize(_CENT), ttc.quantize(_CENT)
-
-
 def _is_bank_ledger_row(row: dict[str, Any]) -> bool:
     if str(row.get("decision_action") or "").strip():
         return True
@@ -1409,18 +1035,9 @@ def _document_ledger_type(row: dict[str, Any]) -> str:
     return SUPPLIER_LEDGER_TYPE_AVOIR if ttc < 0 else SUPPLIER_LEDGER_TYPE_FACTURE
 
 
-def _signed_piece_values(row: dict[str, Any]) -> tuple[Decimal, Decimal, Decimal]:
-    ht, tva, ttc = _piece_values(row)
-    if _document_ledger_type(row) == SUPPLIER_LEDGER_TYPE_AVOIR or ttc < 0:
-        return -abs(ht), -abs(tva), -abs(ttc)
-    return abs(ht), abs(tva), abs(ttc)
-
-
 def _ledger_status(is_bank: bool, raw_status: str, matched: bool) -> str:
     if not is_bank:
         return "LETTRE" if matched else "NON_LETTRE"
-    if matched and raw_status == "PENDING":
-        return "RAPPROCHE"
     if raw_status == "PENDING":
         return "A_RAPPROCHER"
     if raw_status == "INVOICE_ATTACHED":
@@ -1478,9 +1095,8 @@ def _build_supplier_ledger_entries(
     rows: list[dict[str, Any]],
     *,
     strict_tiers: bool = False,
-    refund_as_credit: bool = True,
+    refund_as_credit: bool = False,
 ) -> list[SupplierLedgerEntry]:
-    rows = _dedupe_document_rows(rows)
     matched_invoice_ids = {
         str(row.get("decision_invoice_id"))
         for row in rows
@@ -1506,18 +1122,13 @@ def _build_supplier_ledger_entries(
         raw_status = str(row.get("raw_status") or row.get("status") or "PENDING")
         action = str(row.get("decision_action") or "")
         supplier_name = _ledger_supplier(row)
-        if is_invalid_tier_name(supplier_name) or is_remise_encaissement(
-            row.get("label")
-        ):
-            continue
         tiers = _tier_reference()
         if tiers.is_internal(supplier_name):
             continue
         role = tiers.role_for(supplier_name)
-        sale_row = _is_sales_row(row)
         if strict_tiers and role not in {"FOURNISSEUR", "PRESTATAIRE"}:
             continue
-        if role == "CLIENT" and not sale_row:
+        if role == "CLIENT":
             continue
         if _is_bank_ledger_row(row):
             if action == "PERSONAL_EXPENSE" or raw_status == "BOOKED_PERSONAL":
@@ -1527,13 +1138,6 @@ def _build_supplier_ledger_entries(
             if debit == 0 and credit == 0:
                 continue
             matched = bool(row.get("decision_invoice_id")) or raw_status != "PENDING"
-            reconciliation_status = str(
-                row.get("reconciliation_status") or ""
-            ).upper()
-            if reconciliation_status in _PAID_RECONCILIATION_STATUSES or (
-                reconciliation_status == "REMBOURSE_RAPPROCHE"
-            ):
-                matched = True
             is_refund = refund_as_credit and credit > 0 and debit == 0
             entry_type = (
                 SUPPLIER_LEDGER_TYPE_AVOIR_REMBOURSEMENT
@@ -1556,9 +1160,6 @@ def _build_supplier_ledger_entries(
                     or ""
                 ).strip()
                 piece_pdf = str(matched_row.get("piece_pdf") or "").strip()
-            bank_status = _ledger_status(True, raw_status, matched)
-            if _is_paintcar_row(row) and not matched:
-                bank_status = "A_RAPPROCHER — Facture(s) Paintcar manquante(s)"
             entries.append(
                 SupplierLedgerEntry(
                     entry_type=entry_type,
@@ -1569,14 +1170,13 @@ def _build_supplier_ledger_entries(
                     label=str(row.get("label") or ""),
                     debit=credit if is_refund else debit,
                     credit=Decimal("0.00") if is_refund else credit,
-                    status=bank_status,
+                    status=_ledger_status(True, raw_status, matched),
                     raw_status=raw_status,
                     line_id=str(row.get("line_id") or ""),
                     invoice_id=piece_number or matched_id or None,
                     supplier=supplier_name,
                     matched=matched,
                     matchable=False,
-                    exercise_year=_exercise_year_value(row),
                     matched_pieces=piece_number or matched_id,
                     payment_date=str(row.get("reconciliation_date") or ""),
                     payment_method=_payment_method_label(
@@ -1585,15 +1185,6 @@ def _build_supplier_ledger_entries(
                         or row.get("label")
                     ),
                     piece_pdf=piece_pdf,
-                    invoice_url=str(row.get("invoice_url") or ""),
-                    bank_debit=(
-                        Decimal("0.00") if is_refund else debit.quantize(_CENT)
-                    ),
-                    bank_credit=(
-                        credit.quantize(_CENT)
-                        if is_refund
-                        else Decimal("0.00")
-                    ),
                 )
             )
             continue
@@ -1601,14 +1192,6 @@ def _build_supplier_ledger_entries(
             continue
         ttc = _ledger_amount_ttc(row)
         entry_type = _document_ledger_type(row)
-        cross_sale_to_supplier = sale_row and role in {
-            "FOURNISSEUR",
-            "PRESTATAIRE",
-        }
-        if cross_sale_to_supplier:
-            # An APD sale billed to a supplier is a credit reducing the debt:
-            # it is booked in the supplier's principal-role ledger as an avoir.
-            entry_type = SUPPLIER_LEDGER_TYPE_AVOIR
         personal = is_personal_expense(row)
         invoice_id = str(
             row.get("document_invoice_id")
@@ -1617,32 +1200,12 @@ def _build_supplier_ledger_entries(
             or ""
         )
         matched = invoice_id in matched_invoice_ids
-        piece_reconciliation = str(
-            row.get("reconciliation_status") or ""
-        ).upper()
-        if piece_reconciliation in _PAID_RECONCILIATION_STATUSES or (
-            piece_reconciliation == "REMBOURSE_RAPPROCHE"
-        ):
-            matched = True
         if entry_type == SUPPLIER_LEDGER_TYPE_AVOIR:
             debit = abs(ttc).quantize(_CENT)
             credit = Decimal("0.00")
         else:
             debit = Decimal("0.00")
             credit = abs(ttc).quantize(_CENT)
-        piece_ht, piece_tva, piece_ttc = _piece_values(row)
-        if entry_type == SUPPLIER_LEDGER_TYPE_AVOIR:
-            piece_ht, piece_tva, piece_ttc = (
-                -abs(piece_ht),
-                -abs(piece_tva),
-                -abs(piece_ttc),
-            )
-        else:
-            piece_ht, piece_tva, piece_ttc = (
-                abs(piece_ht),
-                abs(piece_tva),
-                abs(piece_ttc),
-            )
         entries.append(
             SupplierLedgerEntry(
                 entry_type=entry_type,
@@ -1668,7 +1231,6 @@ def _build_supplier_ledger_entries(
                     and not matched
                     and (debit != 0 or credit != 0)
                 ),
-                exercise_year=_exercise_year_value(row),
                 matched_pieces=str(row.get("reconciliation_reference") or ""),
                 payment_date=str(row.get("reconciliation_date") or ""),
                 payment_method=_payment_method_label(
@@ -1676,12 +1238,6 @@ def _build_supplier_ledger_entries(
                     or row.get("payment_method")
                     or ""
                 ),
-                piece_pdf=str(row.get("piece_pdf") or ""),
-                invoice_url=str(row.get("invoice_url") or ""),
-                piece_ht=piece_ht.quantize(_CENT),
-                piece_tva=piece_tva.quantize(_CENT),
-                piece_ttc=piece_ttc.quantize(_CENT),
-                vat_regime=vat_regime_for_row(row),
             )
         )
     return entries
@@ -1698,11 +1254,13 @@ def _group_supplier_entries(
     tiers = _tier_reference()
     for entry in entries:
         name = entry.supplier.strip() or "NON_AFFECTE"
-        if is_invalid_tier_name(name):
-            continue
         if tiers.is_internal(name):
             continue
-        canonical = tiers.canonical_name(name) or name
+        canonical = (
+            tiers.canonical_name(name)
+            if strict_tiers and tiers.resolve(name) is not None
+            else name
+        ) or name
         key = " ".join(canonical.casefold().split())
         if key not in groups:
             groups[key] = []
@@ -1763,7 +1321,7 @@ def _find_combination(
         combination = _mask_entries(left_mask, left_entries) + _mask_entries(
             right_mask, right_entries
         )
-        if combination and len(combination) <= MAX_SUBSET_SUM_PIECES:
+        if combination:
             return _Combination(True, tuple(combination), Decimal("0.00"), truncated)
 
     right_sums = sorted(right)
@@ -1780,7 +1338,7 @@ def _find_combination(
             combination = _mask_entries(left_mask, left_entries) + _mask_entries(
                 right[right_sum], right_entries
             )
-            if not combination or len(combination) > MAX_SUBSET_SUM_PIECES:
+            if not combination:
                 continue
             total = left_sum + right_sum
             key = (abs(target_cents - total), len(combination), total)
@@ -1818,21 +1376,9 @@ def _build_supplier_diagnostics(
     diagnostics: list[SupplierLedgerDiagnostic] = []
     for payment in payments:
         result = _find_combination(open_items, payment.debit)
-        paintcar = _is_paintcar_row(
-            {
-                "counterparty": payment.supplier,
-                "label": payment.label,
-            }
-        )
         if result.exact:
             status = "EXACT"
             message = "Combinaison exacte"
-        elif paintcar:
-            status = "A_RAPPROCHER"
-            message = "Facture(s) Paintcar manquante(s)"
-            result = _Combination(
-                False, (), result.residual, result.truncated
-            )
         elif not result.items:
             status = "AUCUNE_PIECE"
             message = (
@@ -1854,7 +1400,7 @@ def _build_supplier_diagnostics(
             else:
                 message = "Écart nul"
         if result.truncated:
-            message += " (combinaison limitée à 4 pièces)"
+            message += " (analyse limitée à 30 pièces)"
         diagnostics.append(
             SupplierLedgerDiagnostic(
                 payment_id=payment.line_id,
@@ -1953,18 +1499,13 @@ def _write_supplier_ledger_sheet(
     running = Decimal("0.00")
     equilibrium_rows: list[int] = []
     for index, entry in enumerate(entries, start=2):
-        running = (
-            running + entry.piece_ttc - entry.bank_debit + entry.bank_credit
-        ).quantize(_CENT)
+        running = (running + entry.credit - entry.debit).quantize(_CENT)
         link_invoice = (
             entry.invoice_id
             or entry.matched_pieces
             or entry.reference
         )
-        if entry.entry_type in {
-            SUPPLIER_LEDGER_TYPE_PAIEMENT,
-            SUPPLIER_LEDGER_TYPE_AVOIR_REMBOURSEMENT,
-        } and entry.matched_pieces:
+        if entry.entry_type == SUPPLIER_LEDGER_TYPE_PAIEMENT and entry.matched_pieces:
             link_invoice = entry.matched_pieces.split(" + ")[0].strip()
         piece_link = (
             _piece_link_for_row(
@@ -1973,7 +1514,6 @@ def _write_supplier_ledger_sheet(
                     "invoice_id": link_invoice,
                     "category": DocumentCategory.ACHATS_MARCHANDISES.value,
                     "piece_pdf": entry.piece_pdf,
-                    "invoice_url": entry.invoice_url,
                 },
             )
             if workbook_path is not None
@@ -1982,34 +1522,28 @@ def _write_supplier_ledger_sheet(
         matched_display = _supplier_matched_display(entry)
         values = (
             _date_cell(entry.operation_date),
-            entry.exercise_year
-            or _exercise_year_value(
-                {"operation_date": entry.operation_date}
-            ),
             entry.entry_type,
             _text(entry.reference),
             _text(entry.label),
-            entry.piece_ht,
-            entry.piece_tva,
-            _text(entry.vat_regime),
-            entry.piece_ttc,
-            entry.bank_debit,
-            entry.bank_credit,
+            entry.debit,
+            entry.credit,
             None,
             _text(entry.status),
-            _text(matched_display),
+            *((_text(matched_display),) if include_matched_pieces else ()),
             piece_link,
         )
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(row=index, column=column)
-            if column == len(columns) and _write_piece_link(cell, value):
+            if column == len(columns) and _write_piece_link(
+                cell, value
+            ):
                 cell.border = border
                 continue
-            if column == 12:
+            if column == 7:
                 cell.value = (
-                    f"=I{index}-J{index}+K{index}"
+                    f"=F{index}-E{index}"
                     if index == 2
-                    else f"=L{index - 1}+I{index}-J{index}+K{index}"
+                    else f"=G{index - 1}+F{index}-E{index}"
                 )
             elif isinstance(value, Decimal):
                 cell.value = float(value)
@@ -2018,22 +1552,17 @@ def _write_supplier_ledger_sheet(
             cell.border = border
             if index % 2 == 0:
                 cell.fill = band_fill
-            if column in (6, 7, 9, 10, 11, 12):
-                cell.number_format = (
-                    LEDGER_BALANCE_NUMBER_FORMAT
-                    if column == 12
-                    else "#,##0.00"
-                )
+            if column in (5, 6):
+                cell.number_format = "#,##0.00"
                 cell.alignment = Alignment(
                     horizontal="right", vertical="center"
                 )
-                if column == 12 and running == 0:
-                    cell.font = Font(color=LEDGER_BALANCE_ZERO_COLOR)
-                if (
-                    column == 12
-                    and running == 0
-                    and (entry.bank_debit or entry.bank_credit)
-                ):
+            elif column == 7:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(
+                    horizontal="right", vertical="center"
+                )
+                if running == 0:
                     cell.fill = equilibrium_fill
                     cell.comment = Comment("Point d'équilibre", "DSH-Core")
                     equilibrium_rows.append(index)
@@ -2043,74 +1572,50 @@ def _write_supplier_ledger_sheet(
                 )
                 if isinstance(value, date_cls):
                     cell.number_format = "DD/MM/YYYY"
-            elif column in (2, 3):
+            elif column == 2:
                 cell.alignment = Alignment(
                     horizontal="center", vertical="center"
                 )
             else:
                 cell.alignment = Alignment(
-                    vertical="center", wrap_text=column in (4, 5, 8, 13, 14)
+                    vertical="center", wrap_text=column in (3, 4, 8)
                 )
 
     last_data_row = len(entries) + 1
-    sheet.auto_filter.ref = f"A1:O{last_data_row}"
+    sheet.auto_filter.ref = (
+        f"A1:{get_column_letter(len(columns) - 1)}{last_data_row}"
+    )
     sheet.freeze_panes = "A2"
 
-    total_pieces_row = last_data_row + 1
-    total_bank_row = last_data_row + 2
-    gap_row = last_data_row + 3
-    summary_labels = (
-        (total_pieces_row, "TOTAL PIÈCES (FACTURES - AVOIRS)"),
-        (total_bank_row, "TOTAL BANQUE (OPÉRATIONS)"),
-        (gap_row, "ÉCART À JUSTIFIER (PIÈCES TTC - DÉCAISSEMENTS NETS)"),
-    )
-    for row_index, label in summary_labels:
-        sheet.cell(row=row_index, column=1, value=label)
-        for column in range(1, len(columns) + 1):
-            cell = sheet.cell(row=row_index, column=column)
-            cell.font = Font(bold=True)
-            cell.fill = total_fill
-            cell.border = total_border
-            if column in (6, 7, 9, 10, 11, 12):
-                cell.number_format = (
-                    LEDGER_BALANCE_NUMBER_FORMAT
-                    if column == 12
-                    else "#,##0.00"
-                )
-                cell.alignment = Alignment(
-                    horizontal="right", vertical="center"
-                )
-            else:
-                cell.alignment = Alignment(
-                    horizontal="left", vertical="center"
-                )
-    if entries:
-        sheet.cell(row=total_pieces_row, column=6, value=f"=SUM(F2:F{last_data_row})")
-        sheet.cell(row=total_pieces_row, column=7, value=f"=SUM(G2:G{last_data_row})")
-        sheet.cell(row=total_pieces_row, column=9, value=f"=SUM(I2:I{last_data_row})")
-        sheet.cell(row=total_bank_row, column=10, value=f"=SUM(J2:J{last_data_row})")
-        sheet.cell(row=total_bank_row, column=11, value=f"=SUM(K2:K{last_data_row})")
-        sheet.cell(row=total_bank_row, column=12, value=f"=L{last_data_row}")
-        sheet.cell(
-            row=gap_row,
-            column=9,
-            value=f"=I{total_pieces_row}-(J{total_bank_row}-K{total_bank_row})",
-        )
-    else:
-        sheet.cell(row=total_pieces_row, column=6, value=0)
-        sheet.cell(row=total_pieces_row, column=7, value=0)
-        sheet.cell(row=total_pieces_row, column=9, value=0)
-        sheet.cell(row=total_bank_row, column=10, value=0)
-        sheet.cell(row=total_bank_row, column=11, value=0)
-        sheet.cell(row=total_bank_row, column=12, value=0)
-        sheet.cell(row=gap_row, column=9, value=0)
+    total_row = last_data_row + 1
+    total_values = {
+        1: SUPPLIER_LEDGER_TOTAL_LABEL,
+        5: f"=SUM(E2:E{last_data_row})" if entries else 0,
+        6: f"=SUM(F2:F{last_data_row})" if entries else 0,
+        7: f"=G{last_data_row}" if entries else 0,
+        8: "SOLDE FINAL",
+    }
+    for column in range(1, len(columns) + 1):
+        cell = sheet.cell(row=total_row, column=column)
+        cell.font = Font(bold=True)
+        cell.fill = total_fill
+        cell.border = total_border
+        cell.value = total_values.get(column)
+        if column in (5, 6, 7):
+            cell.number_format = "#,##0.00"
+            cell.alignment = Alignment(
+                horizontal="right", vertical="center"
+            )
+        else:
+            cell.alignment = Alignment(
+                horizontal="left", vertical="center"
+            )
     if entries and running == 0:
-        balance_cell = sheet.cell(row=total_bank_row, column=12)
+        balance_cell = sheet.cell(row=total_row, column=7)
         balance_cell.fill = equilibrium_fill
         balance_cell.comment = Comment("Point d'équilibre", "DSH-Core")
 
-    diagnostic_start = gap_row + 2
-
+    diagnostic_start = total_row + 2
     title_cell = sheet.cell(
         row=diagnostic_start,
         column=1,
@@ -2324,7 +1829,7 @@ class SupplierLedgerExporter:
         entries = _build_supplier_ledger_entries(
             rows,
             strict_tiers=self._strict_tiers,
-            refund_as_credit=True,
+            refund_as_credit=self._include_matched_pieces,
         )
         groups = _group_supplier_entries(
             entries, strict_tiers=self._strict_tiers
@@ -2355,7 +1860,6 @@ class SupplierLedgerExporter:
             )
         )
         _validate_output_path(target)
-        merge_pieces_folders(target.parent)
         _write_supplier_ledger_workbook(
             groups,
             diagnostics,
@@ -2388,8 +1892,29 @@ CLIENT_LEDGER_FILENAME = "GRAND_LIVRE_CLIENTS_DETAILLES.xlsx"
 CLIENT_LEDGER_TYPE_FACTURE = "FACTURE"
 CLIENT_LEDGER_TYPE_PAIEMENT = "PAIEMENT"
 CLIENT_LEDGER_TYPE_AVOIR = "AVOIR"
-CLIENT_LEDGER_COLUMNS_LEGACY: tuple[str, ...] = SUPPLIER_LEDGER_COLUMNS_LEGACY
-CLIENT_LEDGER_COLUMNS_P25: tuple[str, ...] = SUPPLIER_LEDGER_COLUMNS_LEGACY
+CLIENT_LEDGER_COLUMNS_LEGACY: tuple[str, ...] = (
+    "Date",
+    "Type",
+    "N° Pièce / Réf",
+    "Libellé",
+    "Débit",
+    "Crédit",
+    "Solde Cumulé",
+    "Code Lettrage / Statut",
+    PIECE_LINK_HEADER,
+)
+CLIENT_LEDGER_COLUMNS_P25: tuple[str, ...] = (
+    "Date",
+    "Type",
+    "N° Pièce / Réf",
+    "Libellé",
+    "Débit",
+    "Crédit",
+    "Solde Cumulé",
+    "Code Lettrage / Statut",
+    "Pièce(s) / Règlement(s) Rapproché(s) en face",
+    PIECE_LINK_HEADER,
+)
 CLIENT_LEDGER_COLUMNS = CLIENT_LEDGER_COLUMNS_LEGACY
 CLIENT_LEDGER_MIN_OPERATIONS = 2
 
@@ -2408,98 +1933,10 @@ class ClientLedgerEntry:
     line_id: str
     invoice_id: str | None
     client: str
-    exercise_year: str = ""
     piece_pdf: str | None = None
-    invoice_url: str = ""
     matched_pieces: str = ""
     payment_date: str = ""
     payment_method: str = ""
-    piece_ht: Decimal = Decimal("0.00")
-    piece_tva: Decimal = Decimal("0.00")
-    piece_ttc: Decimal = Decimal("0.00")
-    vat_regime: str = ""
-    bank_debit: Decimal = Decimal("0.00")
-    bank_credit: Decimal = Decimal("0.00")
-
-
-def apply_client_balance_cutoff(store: Any, tenant_id: str) -> int:
-    """Mark pre-cutoff unpaid invoices ``SOLDEE_AVANT_DEPART``.
-
-    The director never has to provide the 2022-2025 statements: every client
-    starts at ``0.00 EUR`` on the ``Date Départ Solde 0`` stored in
-    ``REFERENTIEL_TIERS_APD.xlsx`` (default ``2025-11-01``).
-    """
-    tiers = _tier_reference()
-    cutoffs: dict[str, str] = {}
-    for record in tiers.records():
-        if record.role != "CLIENT":
-            continue
-        cutoff = str(record.balance_start_date or "").strip() or "2025-11-01"
-        key = normalize_counterparty_name(record.canonical) or record.canonical
-        cutoffs[key] = cutoff
-    if not cutoffs:
-        return 0
-    try:
-        rows = store.list_master_lines(tenant_id)
-    except Exception:  # noqa: BLE001 - cutoff never blocks an export
-        return 0
-    updated_count = 0
-    for row in rows:
-        if not _is_sales_row(row):
-            continue
-        raw_client = str(row.get("counterparty") or "").strip()
-        record = tiers.resolve(raw_client)
-        if record is None or record.role != "CLIENT":
-            continue
-        key = normalize_counterparty_name(record.canonical) or record.canonical
-        cutoff_text = cutoffs.get(key, "2025-11-01")
-        try:
-            cutoff = date_cls.fromisoformat(cutoff_text[:10])
-        except ValueError:
-            continue
-        status = str(row.get("reconciliation_status") or "").upper()
-        if status in _PAID_RECONCILIATION_STATUSES or status in {
-            "DEJA_PAYEE_2025",
-            "SOLDEE_AVANT_DEPART",
-        }:
-            continue
-        invoice_text = str(
-            row.get("operation_date")
-            or row.get("origin_document_date")
-            or ""
-        ).strip()[:10]
-        try:
-            invoice_date = date_cls.fromisoformat(invoice_text)
-        except ValueError:
-            continue
-        if invoice_date >= cutoff:
-            continue
-        payment_text = str(row.get("reconciliation_date") or "").strip()[:10]
-        if payment_text:
-            try:
-                payment_date = date_cls.fromisoformat(payment_text)
-            except ValueError:
-                payment_date = None
-            if payment_date is not None and payment_date >= cutoff:
-                continue
-        updated = dict(row)
-        updated.pop("line_id", None)
-        updated["reconciliation_status"] = "SOLDEE_AVANT_DEPART"
-        updated["reconciliation_reference"] = "SOLDEE_AVANT_DEPART"
-        updated["balance_due"] = "0.00"
-        line_id = str(row.get("line_id") or "")
-        if not line_id:
-            continue
-        try:
-            force = getattr(store, "force_upsert_document_line", None)
-            if callable(force):
-                force(tenant_id, line_id, updated)
-            else:
-                store.upsert_document_line(tenant_id, line_id, updated)
-            updated_count += 1
-        except Exception:  # noqa: BLE001 - one row never blocks the export
-            continue
-    return updated_count
 
 
 def _client_invoice_date(row: dict[str, Any], record: dict[str, Any]) -> str:
@@ -2507,9 +1944,6 @@ def _client_invoice_date(row: dict[str, Any], record: dict[str, Any]) -> str:
         value = str(row.get(key) or "").strip()
         if value:
             return value
-    inferred = _date_from_references(row)
-    if inferred is not None:
-        return inferred.isoformat()
     invoice = str(row.get("invoice_id") or record.get("invoice_id") or "")
     match = re.search(r"FA(\d+)", invoice, re.IGNORECASE)
     if match and int(match.group(1)) < 16406:
@@ -2520,12 +1954,11 @@ def _client_invoice_date(row: dict[str, Any], record: dict[str, Any]) -> str:
 def _client_invoice_entries(
     rows: list[dict[str, Any]], *, strict_tiers: bool = False
 ) -> list[ClientLedgerEntry]:
-    rows = _dedupe_document_rows(rows)
     entries: list[ClientLedgerEntry] = []
     tiers = _tier_reference()
     memory = _learned_memory()
     for row in rows:
-        if not _is_sales_row(row):
+        if str(row.get("category") or "") != DocumentCategory.VENTES_CLIENTS.value:
             continue
         document_type = str(row.get("document_type") or "").strip().upper()
         line_id = str(row.get("line_id") or "")
@@ -2537,11 +1970,7 @@ def _client_invoice_entries(
             continue
         if (
             str(row.get("reconciliation_status") or "").strip().upper()
-            in {
-                "SOLDEE_EXERCICE_ANTERIEUR_2025",
-                "SOLDEE_AVANT_DEPART",
-                "DEJA_PAYEE_2025",
-            }
+            == "SOLDEE_EXERCICE_ANTERIEUR_2025"
         ):
             continue
         record = _summary_record(row)
@@ -2569,19 +1998,6 @@ def _client_invoice_entries(
         reconciliation_reference = _text_field(
             row, "reconciliation_reference", "fitid"
         )
-        piece_ht, piece_tva, piece_ttc = _piece_values(row)
-        if is_credit_note:
-            piece_ht, piece_tva, piece_ttc = (
-                -abs(piece_ht),
-                -abs(piece_tva),
-                -abs(piece_ttc),
-            )
-        else:
-            piece_ht, piece_tva, piece_ttc = (
-                abs(piece_ht),
-                abs(piece_tva),
-                abs(piece_ttc),
-            )
         entries.append(
             ClientLedgerEntry(
                 entry_type=(
@@ -2598,9 +2014,7 @@ def _client_invoice_entries(
                 line_id=line_id,
                 invoice_id=str(record["invoice_id"] or line_id),
                 client=client,
-                exercise_year=_exercise_year_value(row),
                 piece_pdf=str(row.get("piece_pdf") or "") or None,
-                invoice_url=str(row.get("invoice_url") or ""),
                 matched_pieces=reconciliation_reference if paid else "",
                 payment_date=(
                     str(row.get("reconciliation_date") or "") if paid else ""
@@ -2608,97 +2022,8 @@ def _client_invoice_entries(
                 payment_method=(
                     _payment_method_label(reconciliation_reference) if paid else ""
                 ),
-                piece_ht=piece_ht,
-                piece_tva=piece_tva,
-                piece_ttc=piece_ttc,
-                vat_regime=vat_regime_for_row(row),
             )
         )
-    # P27-quinquies: a one-off purchase made from a CLIENT keeps its entry in
-    # the client's principal-role ledger, with an inverted accounting sense
-    # (it reduces the receivable instead of creating a supplier debt).
-    seen_lines = {entry.line_id for entry in entries}
-    for row in rows:
-        if _is_sales_row(row):
-            continue
-        line_id = str(row.get("line_id") or "")
-        if not line_id or line_id in seen_lines:
-            continue
-        document_type = str(row.get("document_type") or "").strip().upper()
-        if document_type in {
-            "OFX",
-            "QFX",
-            "LCR_PAYMENT",
-            "LCR_REMITTANCE",
-            "LCR_SUB_PAYMENT",
-            "SOURCE_OFX",
-            "BORDEREAU_LCR",
-        }:
-            continue
-        if document_type not in {
-            "FACTURE",
-            "AVOIR",
-            "INVOICE",
-            "CREDIT_NOTE",
-            "RECEIPT",
-        }:
-            continue
-        record = _summary_record(row)
-        ttc = record["ttc"] or Decimal("0.00")
-        if ttc == 0:
-            continue
-        raw_client = str(record["counterparty"] or "").strip()
-        role = tiers.role_for(raw_client)
-        if role != "CLIENT":
-            continue
-        client = tiers.canonical_name(raw_client) or memory.canonical_name(
-            raw_client
-        )
-        if not client:
-            continue
-        is_client_credit_note = document_type in {
-            "AVOIR",
-            "CREDIT_NOTE",
-        } or ttc < 0
-        piece_ht, piece_tva, piece_ttc = _piece_values(row)
-        if is_client_credit_note:
-            piece_ht, piece_tva, piece_ttc = (
-                abs(piece_ht),
-                abs(piece_tva),
-                abs(piece_ttc),
-            )
-            debit, credit = abs(ttc).quantize(_CENT), Decimal("0.00")
-            entry_type = CLIENT_LEDGER_TYPE_FACTURE
-        else:
-            piece_ht, piece_tva, piece_ttc = (
-                -abs(piece_ht),
-                -abs(piece_tva),
-                -abs(piece_ttc),
-            )
-            debit, credit = Decimal("0.00"), abs(ttc).quantize(_CENT)
-            entry_type = CLIENT_LEDGER_TYPE_AVOIR
-        entries.append(
-            ClientLedgerEntry(
-                entry_type=entry_type,
-                operation_date=_client_invoice_date(row, record),
-                reference=str(record["invoice_id"] or line_id),
-                label=str(row.get("label") or record["invoice_id"] or ""),
-                debit=debit,
-                credit=credit,
-                status=_reconciliation_label(row),
-                line_id=line_id,
-                invoice_id=str(record["invoice_id"] or line_id),
-                client=client,
-                exercise_year=_exercise_year_value(row),
-                piece_pdf=str(row.get("piece_pdf") or "") or None,
-                invoice_url=str(row.get("invoice_url") or ""),
-                piece_ht=piece_ht,
-                piece_tva=piece_tva,
-                piece_ttc=piece_ttc,
-                vat_regime=vat_regime_for_row(row),
-            )
-        )
-        seen_lines.add(line_id)
     return entries
 
 
@@ -2716,11 +2041,7 @@ def _client_subset(
     def search(index: int, remaining: Decimal, chosen: list[ClientLedgerEntry]):
         if abs(remaining) < _CENT:
             return chosen
-        if (
-            index >= len(items)
-            or remaining < 0
-            or len(chosen) >= MAX_SUBSET_SUM_PIECES
-        ):
+        if index >= len(items) or remaining < 0:
             return None
         entry, amount = items[index]
         if amount <= remaining:
@@ -2730,17 +2051,6 @@ def _client_subset(
         return search(index + 1, remaining, chosen)
 
     return search(0, target.quantize(_CENT), [])
-
-
-def _invoice_not_after_payment(
-    invoice: "ClientLedgerEntry", bank_row: dict[str, Any]
-) -> bool:
-    """P27-sexies - a bank credit never pays a future invoice."""
-    payment_date = _parse_iso_date(bank_row.get("operation_date"))
-    invoice_date = _parse_iso_date(invoice.operation_date)
-    if payment_date is None or invoice_date is None:
-        return True
-    return invoice_date <= payment_date
 
 
 def _client_payment_entries(
@@ -2804,8 +2114,6 @@ def _client_payment_entries(
             if invoice.client == client
             and invoice.reference not in matched_invoices
             and (invoice.debit - invoice.credit) != 0
-            and not _client_entry_is_paid(invoice)
-            and _invoice_not_after_payment(invoice, row)
         ]
         exact = [
             invoice
@@ -2816,9 +2124,15 @@ def _client_payment_entries(
         if exact:
             payment_date = str(row.get("operation_date") or "")
             exact.sort(
-                key=lambda invoice: (
-                    _parse_iso_date(invoice.operation_date) or date_cls.min,
-                    invoice.reference,
+                key=lambda invoice: abs(
+                    (
+                        _parse_iso_date(invoice.operation_date)
+                        or date_cls.min
+                    )
+                    - (
+                        _parse_iso_date(payment_date)
+                        or date_cls.min
+                    )
                 )
             )
             selected = [exact[0]]
@@ -2840,9 +2154,7 @@ def _client_payment_entries(
                 line_id=str(row.get("line_id") or ""),
                 invoice_id=None,
                 client=client,
-                invoice_url=str(row.get("invoice_url") or ""),
                 matched_pieces=" + ".join(matched_pieces),
-                bank_credit=credit.quantize(_CENT),
             )
         )
     return entries
@@ -2890,7 +2202,7 @@ def _client_synthetic_payments(
 
     A synthetic payment is only kept for a global remittance that has no
     individual bank/virement line already booked. Any reference, date/amount
-    pair or amount already lettered on a ``FA1*`` invoice suppresses the
+    pair or amount already lettered on a ``FA16*`` invoice suppresses the
     duplicate ``Règlement lettré (registre)`` line.
     """
     existing_references = {
@@ -2902,8 +2214,8 @@ def _client_synthetic_payments(
         (str(entry.operation_date or ""), entry.credit) for entry in existing
     }
     existing_amounts = {entry.credit for entry in existing}
-    lettered_client_amounts: set[Decimal] = set()
-    lettered_client_references: set[str] = set()
+    lettered_fa16_amounts: set[Decimal] = set()
+    lettered_fa16_references: set[str] = set()
     for entry in existing:
         pieces = [
             piece.strip()
@@ -2911,11 +2223,10 @@ def _client_synthetic_payments(
             if piece.strip()
         ]
         for piece in pieces:
-            if is_client_invoice_reference(piece):
-                lettered_client_amounts.add(entry.credit)
-                lettered_client_references.add(piece.upper())
+            if piece.upper().startswith("FA16"):
+                lettered_fa16_amounts.add(entry.credit)
+                lettered_fa16_references.add(piece.upper())
     synthetic: list[ClientLedgerEntry] = []
-    tiers = _tier_reference()
     for row in invoices:
         status = str(row.get("reconciliation_status") or "").upper()
         if status not in _PAID_RECONCILIATION_STATUSES:
@@ -2927,14 +2238,7 @@ def _client_synthetic_payments(
         amount = amount.quantize(_CENT)
         if amount <= 0:
             continue
-        raw_client = str(record["counterparty"] or "").strip()
-        if tiers.role_for(raw_client) != "CLIENT":
-            # A supplier LCR / credit-card collection is never a customer
-            # payment: it must not create a synthetic client-ledger line.
-            continue
-        client = tiers.canonical_name(raw_client) or _learned_memory().canonical_name(
-            raw_client
-        )
+        client = _learned_memory().canonical_name(record["counterparty"])
         if not client:
             continue
         reference = _text_field(row, "reconciliation_reference", "fitid") or str(
@@ -2949,13 +2253,11 @@ def _client_synthetic_payments(
             continue
         if (date_value, amount) in existing_pairs:
             continue
-        if amount in existing_amounts and is_client_invoice_reference(
-            invoice_reference
-        ):
+        if amount in existing_amounts and invoice_reference.startswith("FA16"):
             continue
-        if amount in lettered_client_amounts:
+        if amount in lettered_fa16_amounts:
             continue
-        if invoice_reference and invoice_reference in lettered_client_references:
+        if invoice_reference and invoice_reference in lettered_fa16_references:
             continue
         existing_references.add(normalized_reference)
         existing_pairs.add((date_value, amount))
@@ -2972,131 +2274,9 @@ def _client_synthetic_payments(
                 line_id=str(row.get("line_id") or ""),
                 invoice_id=None,
                 client=client,
-                invoice_url=str(row.get("invoice_url") or ""),
-                bank_credit=amount,
             )
         )
     return synthetic
-
-
-def _client_entry_is_paid(entry: "ClientLedgerEntry") -> bool:
-    status = str(entry.status or "").upper()
-    return any(paid in status for paid in _PAID_RECONCILIATION_STATUSES)
-
-
-def _apply_bank_lettering_to_invoices(
-    invoices: list[ClientLedgerEntry],
-    bank_entries: list[ClientLedgerEntry],
-) -> list[ClientLedgerEntry]:
-    """Mark pending invoice rows paid when a bank credit matches them.
-
-    ``refresh_cockpit`` already stores the lettering in SQLite; this in-memory
-    fallback keeps the exporter correct for direct callers that have not run
-    the reconciliation pipeline yet (P20/P24/P25 unit stores).
-    """
-    by_reference: dict[str, ClientLedgerEntry] = {}
-    for invoice in invoices:
-        for value in (invoice.reference, invoice.invoice_id or ""):
-            if value:
-                by_reference.setdefault(_fold(value), invoice)
-    replacements: dict[int, ClientLedgerEntry] = {}
-    for payment in bank_entries:
-        if str(payment.status or "").upper() != "LETTRE":
-            continue
-        pieces = [
-            piece.strip()
-            for piece in re.split(r"\s*\+\s*", payment.matched_pieces or "")
-            if piece.strip()
-        ]
-        for piece in pieces:
-            invoice = by_reference.get(_fold(piece))
-            if invoice is None or _client_entry_is_paid(invoice):
-                continue
-            replacements[id(invoice)] = replace(
-                invoice,
-                payment_date=payment.operation_date or "",
-                payment_method=(
-                    payment.payment_method
-                    or _payment_method_label(payment.reference)
-                ),
-                matched_pieces=piece,
-                status=(
-                    f"PAYEE_RAPPROCHEE — {payment.reference}"
-                    if payment.reference
-                    else "PAYEE_RAPPROCHEE"
-                ),
-            )
-    return [replacements.get(id(invoice), invoice) for invoice in invoices]
-
-
-def _client_paid_invoice_payments(
-    invoices: list[ClientLedgerEntry],
-) -> list[ClientLedgerEntry]:
-    """P27-sexies - one ``PAIEMENT`` row per paid customer invoice.
-
-    The row is driven by the invoice lettering stored in SQLite, so a global
-    multi-client remittance always emits one payment row in each customer
-    sheet. The sum of those credits is therefore exactly the TTC of the
-    ``PAYEE_RAPPROCHEE`` invoices, never a partial total.
-    """
-    payments: list[ClientLedgerEntry] = []
-    seen: set[tuple[str, str]] = set()
-    for invoice in invoices:
-        if invoice.entry_type != CLIENT_LEDGER_TYPE_FACTURE:
-            continue
-        if not invoice.payment_date:
-            continue
-        status = str(invoice.status or "").upper()
-        if not any(paid in status for paid in _PAID_RECONCILIATION_STATUSES):
-            continue
-        amount = (invoice.debit - invoice.credit).quantize(_CENT)
-        if amount <= 0:
-            continue
-        key = (invoice.client, invoice.invoice_id or invoice.reference)
-        if key in seen:
-            continue
-        seen.add(key)
-        reference = str(invoice.matched_pieces or invoice.payment_method or "").strip()
-        remise = re.search(
-            r"REMISE(?:\s+ENCAISSEMENT)?(?:\s+CHEQUES)?(?:\s+N)?\s*(\d{2,})",
-            reference,
-            re.IGNORECASE,
-        )
-        if remise is not None:
-            number = remise.group(1)
-            reference_value = f"REMISE {number}"
-            label = (
-                f"REMISE ENCAISSEMENT N {number} — "
-                f"Règlement {invoice.invoice_id or invoice.reference}"
-            )
-            status_value = f"LETTRE — REMISE {number}"
-        else:
-            reference_value = reference or invoice.payment_method or "VIREMENT"
-            label = f"Règlement {invoice.invoice_id or invoice.reference}"
-            status_value = (
-                f"LETTRE — {reference_value}" if reference_value else "LETTRE"
-            )
-        payments.append(
-            ClientLedgerEntry(
-                entry_type=CLIENT_LEDGER_TYPE_PAIEMENT,
-                operation_date=invoice.payment_date,
-                reference=reference_value,
-                label=label,
-                debit=Decimal("0.00"),
-                credit=amount,
-                status=status_value,
-                line_id=invoice.line_id,
-                invoice_id=None,
-                client=invoice.client,
-                piece_pdf=invoice.piece_pdf,
-                invoice_url=invoice.invoice_url,
-                matched_pieces=invoice.invoice_id or invoice.reference,
-                payment_date=invoice.payment_date,
-                payment_method=invoice.payment_method,
-                bank_credit=amount,
-            )
-        )
-    return payments
 
 
 def _format_display_date(value: Any) -> str:
@@ -3155,9 +2335,7 @@ def _write_client_ledger_sheet(
     sheet.row_dimensions[1].height = 32
     running = Decimal("0.00")
     for index, entry in enumerate(entries, start=2):
-        running = (
-            running + entry.piece_ttc - entry.bank_credit + entry.bank_debit
-        ).quantize(_CENT)
+        running = (running + entry.debit - entry.credit).quantize(_CENT)
         link_invoice = entry.invoice_id or entry.reference
         if entry.entry_type == CLIENT_LEDGER_TYPE_PAIEMENT and entry.matched_pieces:
             link_invoice = entry.matched_pieces.split(" + ")[0].strip()
@@ -3167,28 +2345,19 @@ def _write_client_ledger_sheet(
                 "invoice_id": link_invoice,
                 "category": DocumentCategory.VENTES_CLIENTS.value,
                 "piece_pdf": entry.piece_pdf,
-                "invoice_url": entry.invoice_url,
             },
         )
         matched_display = _client_matched_display(entry)
         values = (
             _date_cell(entry.operation_date),
-            entry.exercise_year
-            or _exercise_year_value(
-                {"operation_date": entry.operation_date}
-            ),
             entry.entry_type,
             _text(entry.reference),
             _text(entry.label),
-            entry.piece_ht,
-            entry.piece_tva,
-            _text(entry.vat_regime),
-            entry.piece_ttc,
-            entry.bank_debit,
-            entry.bank_credit,
+            entry.debit,
+            entry.credit,
             None,
             _text(entry.status),
-            _text(matched_display),
+            *((_text(matched_display),) if include_matched_pieces else ()),
             link,
         )
         for column, value in enumerate(values, start=1):
@@ -3196,11 +2365,11 @@ def _write_client_ledger_sheet(
             if column == len(columns) and _write_piece_link(cell, value):
                 cell.border = border
                 continue
-            if column == 12:
+            if column == 7:
                 cell.value = (
-                    f"=I{index}-K{index}+J{index}"
+                    f"=E{index}-F{index}"
                     if index == 2
-                    else f"=L{index - 1}+I{index}-K{index}+J{index}"
+                    else f"=G{index - 1}+E{index}-F{index}"
                 )
             elif isinstance(value, Decimal):
                 cell.value = float(value)
@@ -3209,22 +2378,17 @@ def _write_client_ledger_sheet(
             cell.border = border
             if index % 2 == 0:
                 cell.fill = band_fill
-            if column in (6, 7, 9, 10, 11, 12):
-                cell.number_format = (
-                    LEDGER_BALANCE_NUMBER_FORMAT
-                    if column == 12
-                    else "#,##0.00"
-                )
+            if column in (5, 6):
+                cell.number_format = "#,##0.00"
                 cell.alignment = Alignment(
                     horizontal="right", vertical="center"
                 )
-                if column == 12 and running == 0:
-                    cell.font = Font(color=LEDGER_BALANCE_ZERO_COLOR)
-                if (
-                    column == 12
-                    and running == 0
-                    and (entry.bank_debit or entry.bank_credit)
-                ):
+            elif column == 7:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(
+                    horizontal="right", vertical="center"
+                )
+                if running == 0:
                     cell.fill = equilibrium_fill
                     cell.comment = Comment("Solde client soldé", "DSH-Core")
             elif column == 1:
@@ -3233,66 +2397,39 @@ def _write_client_ledger_sheet(
                 )
                 if isinstance(value, date_cls):
                     cell.number_format = "DD/MM/YYYY"
-            elif column in (2, 3):
+            elif column == 2:
                 cell.alignment = Alignment(
                     horizontal="center", vertical="center"
                 )
-            else:
-                cell.alignment = Alignment(
-                    vertical="center", wrap_text=column in (4, 5, 8, 13, 14)
-                )
-    last_data_row = len(entries) + 1
-    total_pieces_row = last_data_row + 1
-    total_bank_row = last_data_row + 2
-    gap_row = last_data_row + 3
-    summary_labels = (
-        (total_pieces_row, "TOTAL PIÈCES (FACTURES - AVOIRS)"),
-        (total_bank_row, "TOTAL BANQUE (OPÉRATIONS)"),
-        (gap_row, "ÉCART À JUSTIFIER (PIÈCES TTC - DÉCAISSEMENTS NETS)"),
+    total_row = len(entries) + 2
+    total_debit = sum((entry.debit for entry in entries), Decimal("0.00"))
+    total_credit = sum((entry.credit for entry in entries), Decimal("0.00"))
+    totals = {
+        1: "TOTAL",
+        5: total_debit.quantize(_CENT),
+        6: total_credit.quantize(_CENT),
+        7: (total_debit - total_credit).quantize(_CENT),
+    }
+    for column in range(1, len(columns) + 1):
+        cell = sheet.cell(row=total_row, column=column)
+        cell.font = Font(bold=True)
+        cell.fill = total_fill
+        cell.border = total_border
+        cell.value = totals.get(column)
+        if column in (5, 6, 7):
+            cell.number_format = "#,##0.00"
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+        else:
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+    sheet.auto_filter.ref = (
+        f"A1:{get_column_letter(len(columns) - 1)}{len(entries) + 1}"
     )
-    for row_index, label in summary_labels:
-        sheet.cell(row=row_index, column=1, value=label)
-        for column in range(1, len(columns) + 1):
-            cell = sheet.cell(row=row_index, column=column)
-            cell.font = Font(bold=True)
-            cell.fill = total_fill
-            cell.border = total_border
-            if column in (6, 7, 9, 10, 11, 12):
-                cell.number_format = (
-                    LEDGER_BALANCE_NUMBER_FORMAT
-                    if column == 12
-                    else "#,##0.00"
-                )
-                cell.alignment = Alignment(
-                    horizontal="right", vertical="center"
-                )
-            else:
-                cell.alignment = Alignment(
-                    horizontal="left", vertical="center"
-                )
-    if entries:
-        sheet.cell(row=total_pieces_row, column=6, value=f"=SUM(F2:F{last_data_row})")
-        sheet.cell(row=total_pieces_row, column=7, value=f"=SUM(G2:G{last_data_row})")
-        sheet.cell(row=total_pieces_row, column=9, value=f"=SUM(I2:I{last_data_row})")
-        sheet.cell(row=total_bank_row, column=10, value=f"=SUM(J2:J{last_data_row})")
-        sheet.cell(row=total_bank_row, column=11, value=f"=SUM(K2:K{last_data_row})")
-        sheet.cell(row=total_bank_row, column=12, value=f"=L{last_data_row}")
-        sheet.cell(
-            row=gap_row,
-            column=9,
-            value=f"=I{total_pieces_row}-(J{total_bank_row}-K{total_bank_row})",
-        )
-    else:
-        sheet.cell(row=total_pieces_row, column=6, value=0)
-        sheet.cell(row=total_pieces_row, column=7, value=0)
-        sheet.cell(row=total_pieces_row, column=9, value=0)
-        sheet.cell(row=total_bank_row, column=10, value=0)
-        sheet.cell(row=total_bank_row, column=11, value=0)
-        sheet.cell(row=total_bank_row, column=12, value=0)
-        sheet.cell(row=gap_row, column=9, value=0)
-    sheet.auto_filter.ref = f"A1:O{last_data_row}"
     sheet.freeze_panes = "A2"
-    widths = (12, 12, 14, 24, 40, 14, 14, 20, 14, 14, 14, 18, 24, 30, 32)
+    widths = (
+        (12, 12, 24, 40, 14, 14, 16, 24, 30, 32)
+        if include_matched_pieces
+        else (12, 12, 24, 40, 14, 14, 16, 24, 32)
+    )
     for column, width in enumerate(widths, start=1):
         sheet.column_dimensions[get_column_letter(column)].width = width
 
@@ -3320,24 +2457,16 @@ class ClientLedgerExporter:
             raise SupplierLedgerExportError(
                 "INVALID_TENANT_ID", repr(tenant_id)
             ) from None
-        try:
-            apply_client_balance_cutoff(self._store, tenant)
-        except Exception:  # noqa: BLE001 - cutoff never blocks the ledger
-            pass
         rows = self._store.list_master_lines(tenant)
         invoice_entries = _client_invoice_entries(
             rows, strict_tiers=self._strict_tiers
         )
-        # P27-sexies - direct callers may not have run the reconciliation
-        # pipeline yet: letter pending invoices from the bank rows in memory
-        # before emitting one PAIEMENT row per paid invoice.
-        bank_entries = _client_payment_entries(
+        payment_entries = _client_payment_entries(
             rows, invoice_entries, strict_tiers=self._strict_tiers
         )
-        invoice_entries = _apply_bank_lettering_to_invoices(
-            invoice_entries, bank_entries
+        payment_entries.extend(
+            _client_synthetic_payments(rows, payment_entries)
         )
-        payment_entries = _client_paid_invoice_payments(invoice_entries)
         grouped: dict[str, list[ClientLedgerEntry]] = {}
         for entry in (*invoice_entries, *payment_entries):
             grouped.setdefault(entry.client, []).append(entry)
@@ -3355,16 +2484,7 @@ class ClientLedgerExporter:
             for client, entries in grouped.items()
             if len(entries) >= CLIENT_LEDGER_MIN_OPERATIONS
             and client.upper()
-            not in {
-                "CLIENTS_CHEQUES",
-                "CLIENTS_LCR",
-                "CLIENT_DIVERS",
-                CLIENTS_ENCAISSEMENT_GROUPE,
-            }
-            and (
-                not self._strict_tiers
-                or _tier_reference().role_for(client) == "CLIENT"
-            )
+            not in {"CLIENTS_CHEQUES", "CLIENTS_LCR", "CLIENT_DIVERS"}
         }
         target = (
             self._export_dir
@@ -3372,7 +2492,6 @@ class ClientLedgerExporter:
             / CLIENT_LEDGER_FILENAME
         )
         _validate_output_path(target)
-        merge_pieces_folders(target.parent)
         workbook = Workbook()
         used_titles: set[str] = set()
         first = True
@@ -3482,24 +2601,6 @@ EXPENSE_SUBCATEGORY_HEADERS: dict[ExpenseSubCategory, tuple[str, ...]] = {
         "TVA",
         "TTC",
     ),
-    ExpenseSubCategory.PROMOTION_CADEAUX_PUBLICITE: (
-        "Date",
-        "Date de Paiement",
-        "Fournisseur",
-        "Description",
-        "HT",
-        "TVA",
-        "TTC",
-    ),
-    ExpenseSubCategory.ASSURANCES_SOCIETE: (
-        "Date",
-        "Date de Paiement",
-        "Compagnie / Contrat",
-        "Description",
-        "HT",
-        "TVA (EXONERE_ASSURANCE_0%)",
-        "TTC",
-    ),
 }
 EXPENSE_SYNTHESIS_HEADERS: tuple[str, ...] = (
     "Sous-catégorie",
@@ -3510,50 +2611,12 @@ EXPENSE_SYNTHESIS_HEADERS: tuple[str, ...] = (
 )
 EXPENSE_SYNTHESIS_FILENAME = "SYNTHESE_FRAIS_GENERAUX.xlsx"
 EXPENSE_SUBTABLE_FILENAME = "TABLEAU_{subcategory}.xlsx"
-# P27-nonies - the director-facing names keep the physical folder readable.
-EXPENSE_SUBTABLE_NAMES: dict[ExpenseSubCategory, str] = {
-    ExpenseSubCategory.PROMOTION_CADEAUX_PUBLICITE: (
-        "TABLEAU_PROMOTION_CADEAUX.xlsx"
-    ),
-    ExpenseSubCategory.ASSURANCES_SOCIETE: "TABLEAU_ASSURANCES_SOCIETE.xlsx",
-}
-# Dedicated internal-transfer summaries (outside the operating result).
-DEDICATED_CATEGORY_FILENAMES: dict[DocumentCategory, str] = {
-    DocumentCategory.PAIEMENT_INTERNE_SOCIETE: (
-        "SYNTHESE_APD_PAIEMENTS_INTERNES_SOCIETE.xlsx"
-    ),
-    DocumentCategory.PAIEMENT_INTERNE_PERSO_REMBOURSEMENT: (
-        "SYNTHESE_APD_COMPTE_COURANT_PERSO.xlsx"
-    ),
-}
-DEDICATED_CATEGORY_LABELS: dict[DocumentCategory, str] = {
-    DocumentCategory.PAIEMENT_INTERNE_SOCIETE: (
-        "Paiements internes société (compte 580000)"
-    ),
-    DocumentCategory.PAIEMENT_INTERNE_PERSO_REMBOURSEMENT: (
-        "Compte courant d'associé (compte 455100)"
-    ),
-}
-
-
-def category_summary_is_mandatory(
-    category: DocumentCategory | str,
-) -> bool:
-    """Return ``True`` for the P27-nonies dedicated internal summaries."""
-    try:
-        selected = DocumentCategory(category)
-    except (TypeError, ValueError):
-        return False
-    return selected in DEDICATED_CATEGORY_FILENAMES
-
-
 MASTER_PIECES_FILENAME = "TABLEAU_MERE_PIECES_COMPTABLES.xlsx"
 MASTER_ACHATS_FILENAME = MASTER_PIECES_FILENAME
 LEGACY_MASTER_ACHATS_FILENAME = "TABLEAU_MERE_ACHATS_CHARGES.xlsx"
 MASTER_BANQUE_TVA_FILENAME = "TABLEAU_MERE_BANQUE_TVA.xlsx"
 MASTER_PIECES_HEADERS: tuple[str, ...] = (
     "Date Pièce",
-    "Exercice Année",
     "Date de Paiement",
     "Flux (VENTE_CLIENT / ACHAT_FOURNISSEUR)",
     "Tiers (Client ou Fournisseur)",
@@ -3605,32 +2668,6 @@ _SUBCATEGORY_KEYWORDS: tuple[tuple[ExpenseSubCategory, tuple[str, ...]], ...] = 
             "tradeinn",
             "representation",
             "représentation",
-        ),
-    ),
-    (
-        ExpenseSubCategory.ASSURANCES_SOCIETE,
-        (
-            "bpce iard",
-            "assurance",
-            "assurances",
-            "prime d'assurance",
-            "primes d'assurance",
-            "maif",
-            "axa",
-            "allianz",
-            "generali",
-            "mma",
-        ),
-    ),
-    (
-        ExpenseSubCategory.PROMOTION_CADEAUX_PUBLICITE,
-        (
-            "cadeaux",
-            "cadeau client",
-            "promotion",
-            "publicite",
-            "publicité",
-            "goodies",
         ),
     ),
     (
@@ -3706,44 +2743,6 @@ def _parse_iso_date(value: Any) -> date_cls | None:
         except ValueError:
             return None
     return None
-
-
-_REFERENCE_DATE_COMPACT = re.compile(
-    r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)"
-)
-_REFERENCE_DATE_ISO = re.compile(
-    r"(?<!\d)(20\d{2})[-_.](0[1-9]|1[0-2])[-_.](0[1-9]|[12]\d|3[01])(?!\d)"
-)
-
-
-def _date_from_references(row: dict[str, Any]) -> date_cls | None:
-    """Infer the piece date from a filename such as ``..._20260107_...``."""
-    for key in ("invoice_url", "piece_pdf", "label", "invoice_id", "line_id"):
-        text = str(row.get(key) or "")
-        if not text:
-            continue
-        for pattern in (_REFERENCE_DATE_ISO, _REFERENCE_DATE_COMPACT):
-            for match in pattern.finditer(text):
-                try:
-                    return date_cls(
-                        int(match.group(1)),
-                        int(match.group(2)),
-                        int(match.group(3)),
-                    )
-                except ValueError:
-                    continue
-    return None
-
-
-def _canonical_counterparty(value: Any) -> str:
-    """Canonicalise a tier name insensitive to case (``Boxtal`` -> BOXTAL)."""
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    record = _tier_reference().resolve(text)
-    if record is not None:
-        return record.canonical
-    return _learned_memory().canonical_name(text) or text
 
 
 def _text_field(row: dict[str, Any], *keys: str) -> str:
@@ -3830,14 +2829,6 @@ def _hotel_vat_from_row(
 
 
 def _infer_expense_subcategory(row: dict[str, Any]) -> ExpenseSubCategory | None:
-    if _is_sales_row(row) or contains_client_invoice_reference(
-        row.get("invoice_id"),
-        row.get("label"),
-        row.get("invoice_url"),
-        row.get("piece_pdf"),
-        row.get("counterparty"),
-    ):
-        return None
     explicit = str(row.get("expense_subcategory") or "").strip()
     if explicit:
         try:
@@ -3929,7 +2920,6 @@ def _expense_row_values(
         ExpenseSubCategory.INFORMATIQUE_WEB,
         ExpenseSubCategory.HONORAIRES_JURIDIQUES,
         ExpenseSubCategory.FRAIS_REPRESENTATION_PRESIDENT,
-        ExpenseSubCategory.PROMOTION_CADEAUX_PUBLICITE,
     ):
         return (
             date_value,
@@ -3940,18 +2930,6 @@ def _expense_row_values(
             or _text_field(row, "invoice_url"),
             ht,
             tva,
-            ttc,
-        )
-    if subcategory is ExpenseSubCategory.ASSURANCES_SOCIETE:
-        return (
-            date_value,
-            payment_value,
-            record["counterparty"],
-            _text_field(row, "label")
-            or record["invoice_id"]
-            or _text_field(row, "invoice_url"),
-            ht,
-            Decimal("0.00"),
             ttc,
         )
     accommodation = _decimal_field(row, "ht_accommodation") or ht
@@ -3975,223 +2953,10 @@ def _expense_row_values(
     )
 
 
-_FX_MATCH_TOLERANCE = Decimal("0.50")
-
-
-def _is_bank_line(row: dict[str, Any]) -> bool:
-    document_type = str(row.get("document_type") or "").strip().upper()
-    line_id = str(row.get("line_id") or "").strip().upper()
-    return (
-        document_type in {"OFX", "QFX"}
-        or line_id.startswith("OFX-")
-        or _decimal(row.get("debit_amount")) is not None
-        or _decimal(row.get("credit_amount")) is not None
-    )
-
-
-def _bank_ttc(row: dict[str, Any]) -> Decimal | None:
-    debit = _decimal(row.get("debit_amount"))
-    credit = _decimal(row.get("credit_amount"))
-    movement = abs((debit or Decimal("0")) - (credit or Decimal("0")))
-    if movement:
-        return movement.quantize(_CENT)
-    return _decimal(row.get("amount_ttc"))
-
-
-def _fact_date_in_label(label: Any) -> date_cls | None:
-    """Read ``FACT 021126`` -> 02/11/2026 used by card statements."""
-    text = re.sub(r"\s+", " ", str(label or "")).upper()
-    match = re.search(r"FACT(?:URE)?\s*(\d{6})", text)
-    if match is None:
-        return None
-    raw = match.group(1)
-    try:
-        day = int(raw[:2])
-        month = int(raw[2:4])
-        year = 2000 + int(raw[4:6])
-        return date_cls(year, month, day)
-    except ValueError:
-        return None
-
-
-def _same_purchase_amount(
-    invoice_amount: Decimal | None,
-    bank_amount: Decimal | None,
-    row: dict[str, Any],
-) -> bool:
-    if invoice_amount is None or bank_amount is None:
-        return False
-    difference = abs(invoice_amount - bank_amount)
-    if difference < _CENT:
-        return True
-    currency = str(row.get("currency") or "").upper()
-    return (
-        difference <= _FX_MATCH_TOLERANCE
-        and (
-            currency == "USD"
-            or _fact_date_in_label(row.get("label")) is not None
-        )
-    )
-
-
-def _match_bank_for_invoice(
-    invoice_row: dict[str, Any],
-    bank_rows: list[dict[str, Any]],
-    used_ids: set[str],
-) -> dict[str, Any] | None:
-    """Find the single card debit that paid one invoice (P27-nonies)."""
-    supplier = _fold(invoice_row.get("counterparty") or "")
-    if not supplier:
-        return None
-    invoice_date = _parse_iso_date(invoice_row.get("operation_date"))
-    invoice_amount = _summary_record(invoice_row)["ttc"]
-    best: tuple[float, dict[str, Any]] | None = None
-    for bank in bank_rows:
-        bank_id = str(bank.get("line_id") or "")
-        if bank_id in used_ids:
-            continue
-        if _fold(bank.get("counterparty") or "") != supplier:
-            continue
-        if _is_technical_piece_row(bank):
-            continue
-        bank_amount = _bank_ttc(bank)
-        if not _same_purchase_amount(invoice_amount, bank_amount, bank):
-            continue
-        bank_date = _parse_iso_date(bank.get("operation_date"))
-        fact_date = _fact_date_in_label(bank.get("label"))
-        distance = 999.0
-        if invoice_date is not None and bank_date is not None:
-            if bank_date < invoice_date:
-                continue
-            distance = float((bank_date - invoice_date).days)
-            if distance > 20:
-                continue
-        if fact_date is not None and invoice_date is not None:
-            if fact_date != invoice_date and distance > 3:
-                continue
-            if fact_date == invoice_date:
-                distance = 0.0
-        if best is None or distance < best[0]:
-            best = (distance, bank)
-    return best[1] if best is not None else None
-
-
-def _dedupe_receipt_and_invoice_rows(
-    rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Drop the payment ``Receipt`` twin when the real ``Invoice`` exists."""
-    groups: dict[tuple[str, str, Decimal], list[dict[str, Any]]] = {}
-    passthrough: list[dict[str, Any]] = []
-    for row in rows:
-        if _is_bank_line(row):
-            passthrough.append(row)
-            continue
-        record = _summary_record(row)
-        label = _fold(row.get("label") or row.get("invoice_id") or "")
-        if "receipt" not in label and "invoice" not in label:
-            passthrough.append(row)
-            continue
-        key = (
-            _fold(row.get("counterparty") or ""),
-            str(record["date"] or ""),
-            record["ttc"] or Decimal("0.00"),
-        )
-        groups.setdefault(key, []).append(row)
-    result = list(passthrough)
-    for items in groups.values():
-        invoice = next(
-            (
-                item
-                for item in items
-                if "invoice" in _fold(
-                    item.get("label") or item.get("invoice_id") or ""
-                )
-            ),
-            None,
-        )
-        if invoice is None:
-            result.extend(items)
-            continue
-        result.append(invoice)
-    return result
-
-
-def _unify_expense_rows(
-    rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Return one accounting line per purchase, invoice + card debit merged.
-
-    A matched card debit no longer appears as a second ``EN ATTENTE`` line: the
-    invoice keeps the real piece PDF and receives the bank payment date plus
-    the actual debited euros (TVA forced to 0,00 for the OpenRouter USD case).
-    """
-    filtered = [
-        row
-        for row in rows
-        if not _is_technical_piece_row(row)
-    ]
-    filtered = _dedupe_receipt_and_invoice_rows(filtered)
-    bank_rows = [row for row in filtered if _is_bank_line(row)]
-    invoices = [row for row in filtered if not _is_bank_line(row)]
-    used_ids: set[str] = set()
-    merged_rows: list[dict[str, Any]] = []
-    for invoice in invoices:
-        bank = _match_bank_for_invoice(invoice, bank_rows, used_ids)
-        if bank is None:
-            merged_rows.append(invoice)
-            continue
-        used_ids.add(str(bank.get("line_id") or ""))
-        merged = dict(invoice)
-        bank_date = _parse_iso_date(bank.get("operation_date"))
-        bank_amount = _bank_ttc(bank)
-        merged["reconciliation_date"] = (
-            bank_date.isoformat() if bank_date is not None else bank.get(
-                "operation_date"
-            )
-        )
-        merged["reconciliation_status"] = "PAYEE_RAPPROCHEE"
-        merged["payment_source"] = (
-            str(invoice.get("payment_source") or "") or "BANQUE_PRO"
-        )
-        invoice_ttc = _summary_record(invoice)["ttc"]
-        if (
-            bank_amount is not None
-            and (
-                invoice_ttc is None
-                or abs(invoice_ttc - bank_amount) >= _CENT
-            )
-        ):
-            # Foreign-currency card debit (OpenRouter USD): keep the real
-            # debited euros and force VAT to 0,00.
-            merged["amount_ht"] = str(bank_amount)
-            merged["amount_tva"] = "0.00"
-            merged["amount_ttc"] = str(bank_amount)
-        bank_label = str(bank.get("label") or "").strip()
-        if bank_label:
-            merged["label"] = (
-                f"{invoice.get('label') or invoice.get('invoice_id') or ''}"
-                f" (CB {bank_date.strftime('%d/%m/%Y')})"
-                if bank_date is not None
-                else f"{invoice.get('label') or ''} ({bank_label})"
-            )
-        merged_rows.append(merged)
-    merged_rows.extend(
-        row
-        for row in bank_rows
-        if str(row.get("line_id") or "") not in used_ids
-    )
-    return sorted(
-        merged_rows,
-        key=lambda row: (
-            _parse_iso_date(row.get("operation_date")) or date_cls.max,
-            str(row.get("line_id") or row.get("invoice_id") or ""),
-        ),
-    )
-
-
 @dataclass(frozen=True)
 class ExpenseSubCategoryExportReport:
     """Paths produced by the four expense sub-tables and the global summary."""
+
     global_path: Path
     subtable_paths: dict[ExpenseSubCategory, Path]
     subfolders: dict[ExpenseSubCategory, tuple[Path, Path]]
@@ -4239,12 +3004,6 @@ def _write_p17_workbook(
                 continue
             hyperlink = (hyperlinks or {}).get((offset, column))
             if hyperlink:
-                if _write_piece_link(cell, hyperlink, display_text=value):
-                    cell.border = border
-                    cell.alignment = Alignment(
-                        vertical="center", wrap_text=True
-                    )
-                    continue
                 cell.value = value
                 cell.hyperlink = hyperlink
                 cell.font = Font(color="0563C1", underline="single")
@@ -4340,15 +3099,10 @@ class ExpenseSubCategoryExporter:
         frais_dir = base / DocumentCategory.FRAIS_GENERAUX.value
         frais_dir.mkdir(parents=True, exist_ok=True)
 
-        rows = _unify_expense_rows(
-            self._store.list_category_lines(
-                tenant, DocumentCategory.FRAIS_GENERAUX
-            )
+        rows = self._store.list_category_lines(
+            tenant, DocumentCategory.FRAIS_GENERAUX
         )
         grouped: dict[ExpenseSubCategory, list[tuple[Any, ...]]] = {
-            subcategory: [] for subcategory in ExpenseSubCategory
-        }
-        grouped_rows: dict[ExpenseSubCategory, list[dict[str, Any]]] = {
             subcategory: [] for subcategory in ExpenseSubCategory
         }
         unclassified: list[dict[str, Any]] = []
@@ -4361,7 +3115,6 @@ class ExpenseSubCategoryExporter:
             grouped[subcategory].append(
                 _expense_row_values(subcategory, row, record)
             )
-            grouped_rows[subcategory].append(row)
 
         subtable_paths: dict[ExpenseSubCategory, Path] = {}
         subfolders: dict[ExpenseSubCategory, tuple[Path, Path]] = {}
@@ -4375,30 +3128,16 @@ class ExpenseSubCategoryExporter:
             )
             subfolder_03.mkdir(parents=True, exist_ok=True)
             subfolder_04.mkdir(parents=True, exist_ok=True)
-            target_dir = frais_dir / expense_subcategory_folder_name(
-                subcategory
-            )
+            target_dir = frais_dir / subcategory.value
             target_dir.mkdir(parents=True, exist_ok=True)
-            path = target_dir / EXPENSE_SUBTABLE_NAMES.get(
-                subcategory,
-                EXPENSE_SUBTABLE_FILENAME.format(
-                    subcategory=subcategory.value
-                ),
+            path = target_dir / EXPENSE_SUBTABLE_FILENAME.format(
+                subcategory=subcategory.value
             )
-            linked_values = [
-                (*value, _piece_link_for_row(path, row))
-                for value, row in zip(
-                    values, grouped_rows[subcategory], strict=False
-                )
-            ]
             _write_p17_workbook(
                 path,
                 title=f"TABLEAU_{subcategory.value}",
-                headers=(
-                    *EXPENSE_SUBCATEGORY_HEADERS[subcategory],
-                    PIECE_LINK_HEADER,
-                ),
-                rows=linked_values,
+                headers=EXPENSE_SUBCATEGORY_HEADERS[subcategory],
+                rows=values,
             )
             subtable_paths[subcategory] = path
             subfolders[subcategory] = (subfolder_03, subfolder_04)
@@ -4579,8 +3318,6 @@ def _dedup_key(row: dict[str, Any], record: dict[str, Any]) -> tuple[str, str, D
     amount = record["ttc"]
     if not piece or not supplier or amount is None:
         return None
-    if _document_ledger_type(row) == SUPPLIER_LEDGER_TYPE_AVOIR:
-        amount = -abs(amount)
     return (piece.casefold(), supplier, amount)
 
 
@@ -4735,7 +3472,7 @@ def compute_fiscal_totals(
 
 
 _PAID_RECONCILIATION_STATUSES = frozenset(
-    {"PAYEE_RAPPROCHEE", "PAYE", "PAYE_PRELEVE", "SOLDEE"}
+    {"PAYEE_RAPPROCHEE", "PAYE", "SOLDEE"}
 )
 
 
@@ -4778,17 +3515,7 @@ def _is_bank_operation(row: dict[str, Any]) -> bool:
 
 
 def _is_sales_row(row: dict[str, Any]) -> bool:
-    if str(row.get("category") or "") == DocumentCategory.VENTES_CLIENTS.value:
-        return True
-    if contains_client_invoice_reference(
-        row.get("invoice_id"),
-        row.get("label"),
-        row.get("invoice_url"),
-        row.get("piece_pdf"),
-        row.get("counterparty"),
-    ):
-        return True
-    return False
+    return str(row.get("category") or "") == DocumentCategory.VENTES_CLIENTS.value
 
 
 def _master_rows(store: Any, tenant_id: str) -> list[dict[str, Any]]:
@@ -4798,198 +3525,9 @@ def _master_rows(store: Any, tenant_id: str) -> list[dict[str, Any]]:
         for row in _all_master_rows(store, tenant_id)
         if not _is_sales_row(row)
         and not _is_bank_operation(row)
-        and not _is_technical_piece_row(row)
         and str(row.get("document_type") or "").strip().upper()
         not in NON_ACCOUNTABLE_DOCUMENT_TYPES
     ]
-
-
-VAT_CONTROL_SHEET = "CONTROLE_TVA_3_NIVEAUX"
-VAT_CONTROL_HEADERS: tuple[str, ...] = (
-    "Niveau",
-    "Source",
-    "Montant TVA",
-    "Écart vs Niveau 1",
-    "Statut",
-)
-
-
-def compute_vat_3way_control(
-    store: Any, tenant_id: str
-) -> dict[str, Any]:
-    """Compute the three independent VAT totals used by the control sheet."""
-    rows = _all_master_rows(store, tenant_id)
-    pieces = _piece_rows(store, tenant_id)
-    tiers = _tier_reference()
-
-    def included(row: dict[str, Any]) -> bool:
-        if is_apd_self_row(row):
-            return False
-        name = str(row.get("counterparty") or row.get("supplier") or "")
-        return not tiers.is_internal(name)
-
-    supplier_entries = _build_supplier_ledger_entries(
-        rows, strict_tiers=False, refund_as_credit=True
-    )
-    client_entries = _client_invoice_entries(rows, strict_tiers=False)
-    ledger_line_ids = {
-        entry.line_id for entry in (*supplier_entries, *client_entries)
-    }
-    ledger_entries: dict[str, Any] = {}
-    for entry in supplier_entries:
-        ledger_entries[entry.line_id] = entry
-    for entry in client_entries:
-        ledger_entries[entry.line_id] = entry
-    ledger_line_ids = set(ledger_entries)
-    level1 = sum(
-        (
-            _signed_piece_values(row)[1]
-            for row in pieces
-            if included(row) and str(row.get("line_id") or "") in ledger_line_ids
-        ),
-        Decimal("0.00"),
-    ).quantize(_CENT)
-    level2 = sum(
-        (entry.piece_tva for entry in ledger_entries.values()),
-        Decimal("0.00"),
-    ).quantize(_CENT)
-    category_totals: dict[str, Decimal] = {}
-    for category in DocumentCategory:
-        if category is DocumentCategory.BANQUE_FINANCE:
-            continue
-        total = sum(
-            (
-                _signed_piece_values(row)[1]
-                for row in store.list_category_lines(tenant_id, category)
-                if included(row)
-                and str(row.get("line_id") or "") in ledger_line_ids
-            ),
-            Decimal("0.00"),
-        ).quantize(_CENT)
-        if total != 0:
-            category_totals[category.value] = total
-    level3 = sum(category_totals.values(), Decimal("0.00")).quantize(_CENT)
-    excluded_vat = sum(
-        (
-            _signed_piece_values(row)[1]
-            for row in pieces
-            if str(row.get("line_id") or "") not in ledger_line_ids
-        ),
-        Decimal("0.00"),
-    ).quantize(_CENT)
-    bank_rows = [
-        row for row in rows if _is_bank_operation(row)
-    ]
-    bank_vat = sum(
-        (_decimal(row.get("amount_tva")) or Decimal("0.00") for row in bank_rows),
-        Decimal("0.00"),
-    ).quantize(_CENT)
-    paintcar_vat = sum(
-        (
-            _signed_piece_values(row)[1]
-            for row in pieces
-            if _is_paintcar_row(row)
-        ),
-        Decimal("0.00"),
-    ).quantize(_CENT)
-    return {
-        "level1": level1,
-        "level2": level2,
-        "level3": level3,
-        "gap12": (level2 - level1).quantize(_CENT),
-        "gap13": (level3 - level1).quantize(_CENT),
-        "gap23": (level3 - level2).quantize(_CENT),
-        "category_totals": category_totals,
-        "bank_vat": bank_vat,
-        "paintcar_vat": paintcar_vat,
-        "excluded_vat": excluded_vat,
-    }
-
-
-def write_vat_3way_control_sheet(
-    workbook: Any, store: Any, tenant_id: str
-) -> None:
-    """Append/replace the ``CONTROLE_TVA_3_NIVEAUX`` sheet in ``workbook``."""
-    if VAT_CONTROL_SHEET in workbook.sheetnames:
-        del workbook[VAT_CONTROL_SHEET]
-    sheet = workbook.create_sheet(VAT_CONTROL_SHEET)
-    report = compute_vat_3way_control(store, tenant_id)
-    header_fill = PatternFill("solid", fgColor=_HEADER_FILL)
-    header_font = Font(bold=True, color="FFFFFF")
-    for column, header in enumerate(VAT_CONTROL_HEADERS, start=1):
-        cell = sheet.cell(row=1, column=column, value=header)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-    level_values = (
-        ("Niveau 1", "TABLEAU_MERE_PIECES_COMPTABLES.xlsx", report["level1"]),
-        (
-            "Niveau 2",
-            "GRAND_LIVRE_APD_TOUS_FOURNISSEURS.xlsx + "
-            "GRAND_LIVRE_CLIENTS_DETAILLES.xlsx",
-            report["level2"],
-        ),
-        (
-            "Niveau 3",
-            "Synthèses par catégorie (hors double comptage des sous-tableaux)",
-            report["level3"],
-        ),
-    )
-    for row_index, (level, source, value) in enumerate(level_values, start=2):
-        sheet.cell(row=row_index, column=1, value=level)
-        sheet.cell(row=row_index, column=2, value=source)
-        cell = sheet.cell(row=row_index, column=3, value=float(value))
-        cell.number_format = "#,##0.00"
-        gap = 0 if row_index == 2 else float(value - report["level1"])
-        gap_cell = sheet.cell(row=row_index, column=4, value=gap)
-        gap_cell.number_format = "#,##0.00"
-        sheet.cell(
-            row=row_index,
-            column=5,
-            value="OK" if abs(Decimal(str(gap))) < Decimal("0.01") else "ECART",
-        )
-    check_row = 5
-    sheet.cell(row=check_row, column=1, value="Contrôle 3 niveaux")
-    sheet.cell(
-        row=check_row,
-        column=2,
-        value="Écart Niveau 1 / Niveau 2 / Niveau 3",
-    )
-    check = max(
-        abs(report["gap12"]), abs(report["gap13"]), abs(report["gap23"])
-    )
-    check_cell = sheet.cell(row=check_row, column=3, value=float(check))
-    check_cell.number_format = "#,##0.00"
-    sheet.cell(
-        row=check_row,
-        column=5,
-        value="ECART NUL" if check < Decimal("0.01") else "A_VERIFIER",
-    )
-    detail_start = check_row + 2
-    sheet.cell(row=detail_start, column=1, value="DÉTAIL NIVEAU 3")
-    sheet.cell(row=detail_start, column=1).font = Font(bold=True)
-    row_index = detail_start + 1
-    for category, value in sorted(report["category_totals"].items()):
-        sheet.cell(row=row_index, column=1, value="Niveau 3")
-        sheet.cell(row=row_index, column=2, value=category)
-        cell = sheet.cell(row=row_index, column=3, value=float(value))
-        cell.number_format = "#,##0.00"
-        row_index += 1
-    row_index += 1
-    sheet.cell(row=row_index, column=1, value="DÉTAIL HORS PIÈCES")
-    sheet.cell(row=row_index, column=1).font = Font(bold=True)
-    row_index += 1
-    for label, value in (
-        ("TVA bancaire (contrôle indicatif)", report["bank_vat"]),
-        ("TVA autoliquidée Paintcar / Crisol (CA12)", report["paintcar_vat"]),
-    ):
-        sheet.cell(row=row_index, column=1, value=label)
-        cell = sheet.cell(row=row_index, column=3, value=float(value))
-        cell.number_format = "#,##0.00"
-        row_index += 1
-    for column, width in enumerate((22, 62, 18, 18, 16), start=1):
-        sheet.column_dimensions[get_column_letter(column)].width = width
-    sheet.freeze_panes = "A2"
 
 
 def _piece_sort_key(row: dict[str, Any]) -> tuple[Any, int, str, str]:
@@ -5004,108 +3542,12 @@ def _piece_sort_key(row: dict[str, Any]) -> tuple[Any, int, str, str]:
     )
 
 
-_TECHNICAL_DOCUMENT_TYPES = frozenset(
-    {
-        "SOURCE_OFX",
-        "BORDEREAU_LCR",
-        "LCR_REMITTANCE",
-        "LCR_PAYMENT",
-        "LCR_SUB_PAYMENT",
-    }
-)
-_BATCH_PIECE_PREFIXES = (
-    "factures clients",
-    "facture client yucel",
-    "facture carrosserie yucel",
-    "bordereau_remise",
-    "bordereau remise",
-    "detailremise",
-    "detail_remise",
-)
-
-
-def _is_technical_piece_row(row: dict[str, Any]) -> bool:
-    """Return ``True`` for OFX statements, remittance slips and batch PDFs.
-
-    These files are technical containers (or already-split multi-invoice
-    batches), never a unit invoice line of the mother table.
-    """
-    document_type = str(row.get("document_type") or "").strip().upper()
-    if document_type in _TECHNICAL_DOCUMENT_TYPES:
-        return True
-    for key in ("invoice_url", "piece_pdf", "label"):
-        raw = str(row.get(key) or "").strip()
-        if not raw:
-            continue
-        name = raw.replace("\\", "/").rsplit("/", 1)[-1].casefold()
-        if name.endswith((".ofx", ".qfx")):
-            return True
-        folded = _fold(name).replace("_", " ").replace("-", " ")
-        folded = re.sub(r"\s+", " ", folded).strip()
-        if any(folded.startswith(prefix) for prefix in _BATCH_PIECE_PREFIXES):
-            return True
-        if "data " in folded and "archived" in folded:
-            return True
-    return False
-
-
-def _dedupe_document_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep one row per physical piece, preferring the clean local PDF copy."""
-    chosen: dict[tuple[str, str, Decimal], dict[str, Any]] = {}
-    for row in rows:
-        if _is_bank_operation(row) or _is_technical_piece_row(row):
-            continue
-        key = _dedup_key(row, _summary_record(row))
-        if key is None:
-            continue
-        current = chosen.get(key)
-        if current is None or _piece_preference(row) > _piece_preference(current):
-            chosen[key] = row
-    result: list[dict[str, Any]] = []
-    for row in rows:
-        if _is_bank_operation(row):
-            result.append(row)
-            continue
-        if _is_technical_piece_row(row):
-            continue
-        key = _dedup_key(row, _summary_record(row))
-        if key is None:
-            result.append(row)
-            continue
-        best = chosen.get(key)
-        if best is not None and str(best.get("line_id") or "") == str(
-            row.get("line_id") or ""
-        ):
-            result.append(row)
-    return result
-
-
-def _piece_preference(row: dict[str, Any]) -> int:
-    score = 0
-    reference = _fold(
-        f"{row.get('invoice_url') or ''} {row.get('piece_pdf') or ''}"
-    )
-    if "y16v_sd_invoice" in reference or "data_" in reference:
-        score -= 3
-    if str(row.get("piece_pdf") or "").replace("\\", "/").startswith(
-        "PIECES_JOINTES/"
-    ):
-        score += 2
-    if str(row.get("operation_date") or "").strip():
-        score += 1
-    if str(row.get("amount_ttc") or "").strip() not in {"", "0", "0.0", "0.00"}:
-        score += 1
-    return score
-
-
 def _piece_rows(store: Any, tenant_id: str) -> list[dict[str, Any]]:
-    """All unit document pieces (customer sales + supplier purchases/fees)."""
+    """All document pieces (customer sales + supplier purchases/fees)."""
     pieces: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in _all_master_rows(store, tenant_id):
         if _is_bank_operation(row):
-            continue
-        if _is_technical_piece_row(row):
             continue
         if (
             str(row.get("document_type") or "").strip().upper()
@@ -5129,20 +3571,7 @@ def _piece_rows(store: Any, tenant_id: str) -> list[dict[str, Any]]:
             continue
         seen.add(identifier)
         pieces.append(row)
-    pieces = sorted(pieces, key=_piece_sort_key)
-    # P27-quinquies: the same physical piece ingested twice (clean filename +
-    # raw ``Y16V_SD_INVOICE`` twin) must produce a single mother-table line.
-    deduped: dict[tuple[str, str, Decimal], dict[str, Any]] = {}
-    unkeyed: list[dict[str, Any]] = []
-    for row in pieces:
-        key = _dedup_key(row, _summary_record(row))
-        if key is None:
-            unkeyed.append(row)
-            continue
-        current = deduped.get(key)
-        if current is None or _piece_preference(row) > _piece_preference(current):
-            deduped[key] = row
-    return sorted((*deduped.values(), *unkeyed), key=_piece_sort_key)
+    return sorted(pieces, key=_piece_sort_key)
 
 
 def _bank_operations(store: Any, tenant_id: str) -> list[dict[str, Any]]:
@@ -5213,15 +3642,11 @@ def _subset_for_amount(
     visited: set[tuple[int, str]] = set()
 
     def search(
-        index: int, remaining: Decimal, count: int = 0
+        index: int, remaining: Decimal
     ) -> list[dict[str, Any]] | None:
         if abs(remaining) < _CENT:
             return []
-        if (
-            index >= len(items)
-            or remaining < Decimal("0.00")
-            or count >= MAX_SUBSET_SUM_PIECES
-        ):
+        if index >= len(items) or remaining < Decimal("0.00"):
             return None
         if len(visited) > 50_000:
             return None
@@ -5231,12 +3656,10 @@ def _subset_for_amount(
         visited.add(marker)
         document, amount = items[index]
         if amount <= remaining:
-            tail = search(
-                index + 1, (remaining - amount).quantize(_CENT), count + 1
-            )
+            tail = search(index + 1, (remaining - amount).quantize(_CENT))
             if tail is not None:
                 return [document, *tail]
-        return search(index + 1, remaining, count)
+        return search(index + 1, remaining)
 
     return search(0, target.quantize(_CENT))
 
@@ -5344,7 +3767,6 @@ def _pieces_table_rows(
         rows.append(
             (
                 _date_cell(record["date"]),
-                _exercise_year_value(row, record["date"]),
                 _payment_date_cell(row),
                 (
                     "VENTE_CLIENT"
@@ -5371,14 +3793,6 @@ def _bank_counterparty_display(
     """Identify the third party of one bank line (P24 accountant column)."""
     memory = _learned_memory()
     raw = _text_field(row, "counterparty", "supplier")
-    label = _text_field(row, "label")
-    if is_remise_encaissement(label):
-        return f"{CLIENTS_ENCAISSEMENT_GROUPE} [CLIENT]"
-    tier, role, _category = bank_tier_defaults(
-        label=label, counterparty=raw
-    )
-    if tier == VIREMENT_A_QUALIFIER:
-        return VIREMENT_A_QUALIFIER
     nature = ""
     name = ""
     if matched:
@@ -5386,15 +3800,15 @@ def _bank_counterparty_display(
         natures: list[str] = []
         for document in matched:
             record = _summary_record(document)
-            label_value = str(record["counterparty"] or "").strip()
-            if label_value:
-                names.append(label_value)
+            label = str(record["counterparty"] or "").strip()
+            if label:
+                names.append(label)
             natures.append("CLIENT" if _is_sales_row(document) else "FOURNISSEUR")
-        name = _canonical_counterparty(names[0]) if names else raw
+        name = memory.canonical_name(names[0]) if names else raw
         nature = "CLIENT" if "CLIENT" in natures else "FOURNISSEUR"
     label_text = " ".join(
         (
-            label,
+            _text_field(row, "label"),
             _text_field(row, "payment_reference"),
             _text_field(row, "remittance_reference"),
         )
@@ -5403,7 +3817,7 @@ def _bank_counterparty_display(
         name = (
             memory.match_reference(label_text)
             or memory.match_reference(raw)
-            or _canonical_counterparty(raw)
+            or memory.canonical_name(raw)
         )
     folded = _fold(f"{raw} {label_text}")
     if not name or _fold(name) == _fold(label_text):
@@ -5419,66 +3833,10 @@ def _bank_counterparty_display(
         else:
             name = raw or name
             nature = nature or ("FOURNISSEUR" if name else "")
-    canonical = _canonical_counterparty(name) or name
-    if not canonical or is_invalid_tier_name(canonical):
-        return VIREMENT_A_QUALIFIER
+    canonical = memory.canonical_name(name) or name
+    if not canonical:
+        return "NON IDENTIFIE"
     return f"{canonical} [{nature}]" if nature else canonical
-
-
-def _is_remise_encaissement(label: Any) -> bool:
-    return "REMISE ENCAISSEMENT" in _fold(label).upper()
-
-
-def _split_remise_rows(
-    row: dict[str, Any],
-    matched: list[dict[str, Any]],
-    movement: Decimal,
-    workbook_path: Path,
-    start_index: int,
-) -> tuple[list[tuple[Any, ...]], dict[tuple[int, int], str]]:
-    """Explode one multi-client LCR remise into one row per customer invoice."""
-    label = _text_field(row, "label")
-    rows: list[tuple[Any, ...]] = []
-    hyperlinks: dict[tuple[int, int], str] = {}
-    total = Decimal("0.00")
-    for offset, document in enumerate(matched):
-        record = _summary_record(document)
-        ttc = (record["ttc"] or Decimal("0.00")).quantize(_CENT)
-        total += ttc
-        number = _piece_number_from_row(document) or record["invoice_id"]
-        client = str(record["counterparty"] or "").strip() or "CLIENT"
-        rows.append(
-            (
-                _date_cell(row.get("operation_date")),
-                client,
-                "LCR_ENCAISSEMENT_LOT",
-                f"{label} (Lot {movement} €) — Facture {number}",
-                Decimal("0.00"),
-                ttc,
-                str(number),
-                (record["tva"] or Decimal("0.00")).quantize(_CENT),
-                Decimal("0.00"),
-            )
-        )
-        link = _piece_link_for_row(workbook_path, document)
-        if link:
-            hyperlinks[(start_index + offset, 7)] = link
-    residual = (movement - total).quantize(_CENT)
-    if residual != 0:
-        rows.append(
-            (
-                _date_cell(row.get("operation_date")),
-                "ECART REMISE",
-                "LCR_ENCAISSEMENT_LOT",
-                f"{label} (Lot {movement} €) — Écart de lettrage",
-                Decimal("0.00"),
-                residual,
-                "ECART",
-                Decimal("0.00"),
-                Decimal("0.00"),
-            )
-        )
-    return rows, hyperlinks
 
 
 def _bank_mirror_rows(
@@ -5487,8 +3845,7 @@ def _bank_mirror_rows(
     documents = _piece_rows(store, tenant_id)
     rows: list[tuple[Any, ...]] = []
     hyperlinks: dict[tuple[int, int], str] = {}
-    row_index = 2
-    for row in _bank_operations(store, tenant_id):
+    for offset, row in enumerate(_bank_operations(store, tenant_id), start=2):
         movement = _movement_amount(row)
         matched = _match_bank_documents(row, documents)
         if matched:
@@ -5503,24 +3860,6 @@ def _bank_mirror_rows(
                 subset = _subset_for_amount(matched, movement)
                 if subset is not None:
                     matched = subset
-        label = _text_field(row, "label")
-        if not matched and _is_remise_encaissement(label):
-            candidates = [
-                document
-                for document in documents
-                if _is_sales_row(document)
-                and str(document.get("reconciliation_status") or "").upper()
-                not in _PAID_RECONCILIATION_STATUSES
-            ]
-            matched = _subset_for_amount(candidates, movement) or []
-        if _is_remise_encaissement(label) and len(matched) > 1:
-            split_rows, split_links = _split_remise_rows(
-                row, matched, movement, workbook_path, row_index
-            )
-            rows.extend(split_rows)
-            hyperlinks.update(split_links)
-            row_index += len(split_rows)
-            continue
         numbers: list[str] = []
         links: list[str] = []
         matched_total = Decimal("0.00")
@@ -5535,10 +3874,6 @@ def _bank_mirror_rows(
             link = _piece_link_for_row(workbook_path, document)
             if link:
                 links.append(link)
-        if not links:
-            bank_link = _piece_link_for_row(workbook_path, row)
-            if bank_link:
-                links.append(bank_link)
         display = " + ".join(dict.fromkeys(numbers)) or "NON RAPPROCHEE"
         debit = _decimal(row.get("debit_amount")) or Decimal("0.00")
         credit = _decimal(row.get("credit_amount")) or Decimal("0.00")
@@ -5554,7 +3889,7 @@ def _bank_mirror_rows(
                 _bank_counterparty_display(row, matched),
                 _text_field(row, "payment_method", "document_type", "category")
                 or ("DEBIT" if debit else "CREDIT"),
-                label,
+                _text_field(row, "label"),
                 debit,
                 credit,
                 display,
@@ -5563,8 +3898,7 @@ def _bank_mirror_rows(
             )
         )
         if links:
-            hyperlinks[(row_index, 7)] = links[0]
-        row_index += 1
+            hyperlinks[(offset, 7)] = links[0]
     return rows, hyperlinks
 
 
@@ -5596,7 +3930,6 @@ class MasterTableExporter:
             else tree.state_dir(FolderState.EXPORT_COMPTA) / tenant
         )
         output_dir.mkdir(parents=True, exist_ok=True)
-        merge_pieces_folders(output_dir)
         pieces_path = output_dir / MASTER_PIECES_FILENAME
         banque_path = output_dir / MASTER_BANQUE_TVA_FILENAME
         rows = _master_rows(self._store, tenant)

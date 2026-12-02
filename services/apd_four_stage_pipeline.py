@@ -30,16 +30,11 @@ from typing import Any, Callable, Iterable
 from schemas.folder_state_schema import (
     DEFERRED_MONTHS,
     DIRIGEANT_COUNTERPART_ACCOUNT,
-    EXPENSE_SUBCATEGORY_ACCOUNTS,
     DocumentCategory,
     DocumentStatus,
     ExpenseSubCategory,
     FolderState,
     PaymentSource,
-)
-from schemas.accounting_choices import (
-    CATEGORY_ACCOUNTS,
-    INTERNAL_CATEGORY_CHOICES,
 )
 from services.acompleter_readable_service import (
     READABLE_FILENAME,
@@ -57,7 +52,6 @@ from services.accounting_memory_learning_service import (
 )
 from services.tier_reference_service import (
     TIER_REFERENCE_FILENAME,
-    TierReferenceError,
     TierReferenceService,
 )
 from services.apd_evidence_rules import (
@@ -70,34 +64,14 @@ from services.balance_simulation_service import (
     BALANCE_FILENAME,
     BalanceSimulationService,
 )
-from services.bank_reconciliation_service import (
-    CLIENTS_ENCAISSEMENT_GROUPE,
-    CLIENT_SALES_CATEGORY,
-    INSTRUMENT_A_QUALIFIER,
-    VIREMENT_A_QUALIFIER,
-    VIREMENT_A_QUALIFIER_SUGGESTION,
-    authoritative_supplier,
-    bank_tier_defaults,
-    contains_client_invoice_reference,
-    is_remise_encaissement,
-    parse_iso_date,
-    purge_invalid_lcr_remittances,
-    remise_number,
-    remittance_explanation,
-)
 from services.folder_tree_service import (
     ensure_tree,
     migrate_default_to_apd,
     validate_tenant_id,
-    validated_destination,
 )
 from services.ofx_bank_statement_parser import (
     import_ofx_statement,
     parse_ofx_statement,
-)
-from services.payment_instrument_reconciliation_service import (
-    UnmatchedPaymentInstrument,
-    reconcile_payment_instruments,
 )
 from services.pdf_splitter_and_linker import (
     PIECE_LINK_HEADER,
@@ -129,21 +103,6 @@ PURCHASE_CATEGORIES = frozenset(
     }
 )
 PAID_STATUSES = frozenset({"PAYEE_RAPPROCHEE", "PAYE", "SOLDEE"})
-# P27-decies - an ARDOISE line is resolved as soon as the director (or an
-# automatic LCR batch) gave it a final answer. It must leave the pending
-# workbook immediately instead of being re-asked on every refresh.
-SLATE_RESOLVED_STATUSES = frozenset(
-    {
-        *PAID_STATUSES,
-        "DEJA_PAYEE_2025",
-        "IMPAYEE",
-        "VALIDE",
-        "PAYE_PRELEVE",
-        "REMBOURSE_RAPPROCHE",
-        "SOLDEE_AVANT_DEPART",
-        "SOLDEE_EXERCICE_ANTERIEUR_2025",
-    }
-)
 PCG_PURCHASES_GOODS = "607000"
 PCG_SERVICES = "622600"
 PCG_SENSITIVE_EXPENSES = "623800"
@@ -294,21 +253,10 @@ class ApdFourStagePipeline:
         enable_tier_workflow: bool | None = None,
     ) -> None:
         self._tenant_id = validate_tenant_id(tenant_id)
-        # P27-septies - OneDrive edits are merged before any bootstrap or
-        # workbook write, even when the pipeline object itself is constructed.
-        try:
-            from services.onedrive_accounting_bridge_service import (
-                pull_from_onedrive,
-            )
-
-            pull_from_onedrive(self._tenant_id, root=root)
-        except Exception:  # noqa: BLE001 - OneDrive never blocks construction
-            pass
         self._enable_tier_workflow = (
             root is None if enable_tier_workflow is None else enable_tier_workflow
         )
         self._tree = ensure_tree(self._tenant_id, root)
-        self._root = root
         self._tenant_dir = self._tree.root / self._tenant_id
         self._store = store if store is not None else SqliteAccountingStore(db_path or DEFAULT_DB_PATH)
         migrate_default_to_apd(root, store=self._store)
@@ -319,25 +267,17 @@ class ApdFourStagePipeline:
         )
         self._export_dir.mkdir(parents=True, exist_ok=True)
         self._memory = AccountingMemoryLearningService()
-        # P27-septies - one single master tier workbook at the tenant root.
-        # The historical ``04_EXPORT_COMPTA/APD/REFERENTIEL_TIERS_APD.xlsx``
-        # duplicate is never recreated.
         self._tier_reference = TierReferenceService(
-            self._tenant_dir / TIER_REFERENCE_FILENAME,
+            self._export_dir / TIER_REFERENCE_FILENAME,
             store=self._store,
             memory=self._memory,
             tenant_id=self._tenant_id,
         )
-        self._tier_reference.bootstrap(write_missing=False)
+        self._tier_reference.bootstrap()
         self._year = int(year)
+        self._workbook = AcompleterWorkbook(self._tenant_dir)
         self._a_completer_dir = self._tree.state_dir(FolderState.A_COMPLETER)
-        # P27-septies - the technical workbook lives inside ``02_A_COMPLETER``
-        # so the tenant-root ``_A_COMPLETER.xlsx`` duplicate never reappears.
-        self._workbook = AcompleterWorkbook(
-            self._a_completer_dir / "_TECHNIQUE"
-        )
         self._last_reports: dict[int, StageReport] = {}
-        self._unmatched_instruments: tuple[UnmatchedPaymentInstrument, ...] = ()
         for sibling in UNIFIED_TENANT_PREPARATION:
             try:
                 ensure_tree(sibling, root)
@@ -408,13 +348,7 @@ class ApdFourStagePipeline:
             account = DIRIGEANT_COUNTERPART_ACCOUNT
         else:
             payment_source = payment or PaymentSource.BANQUE_PRO.value
-            if category_value in INTERNAL_CATEGORY_CHOICES:
-                account = CATEGORY_ACCOUNTS.get(category_value, PCG_SERVICES)
-            elif sub in EXPENSE_SUBCATEGORY_ACCOUNTS:
-                account = EXPENSE_SUBCATEGORY_ACCOUNTS[
-                    ExpenseSubCategory(sub)
-                ]
-            elif category_value == DocumentCategory.ACHATS_MARCHANDISES.value:
+            if category_value == DocumentCategory.ACHATS_MARCHANDISES.value:
                 account = PCG_PURCHASES_GOODS
             elif sub in {
                 ExpenseSubCategory.RESTAURATION.value,
@@ -479,10 +413,6 @@ class ApdFourStagePipeline:
         except (WorkbookLockedError, AcompleterWorkbookError, PermissionError, OSError):
             existing = {}
         return {
-            "subcategory": (
-                existing.get("Sous-catégorie Frais")
-                or defaults["expense_subcategory"]
-            ),
             "payment_source": (
                 existing.get("Source de Paiement")
                 or defaults["payment_source"]
@@ -504,15 +434,6 @@ class ApdFourStagePipeline:
                 or ""
             ),
         }
-
-    def _exercise_year_for(
-        self, line: dict[str, Any] | None, document_date: date | None = None
-    ) -> str:
-        stored = str((line or {}).get("exercise_year") or "").strip()
-        if stored:
-            return stored
-        value = document_date or parse_iso_date((line or {}).get("operation_date"))
-        return f"{value.year:04d}" if value is not None else ""
 
     def prefill_arbitration_columns(self) -> int:
         """Fill the five P24 arbitration columns for every pending row."""
@@ -629,10 +550,7 @@ class ApdFourStagePipeline:
                 ).strip()
                 if target:
                     name = row.nom_fichier[len("TIER__") : -len(".tier")]
-                    try:
-                        self._tier_reference.learn_alias(name, target)
-                    except TierReferenceError:
-                        continue
+                    self._tier_reference.learn_alias(name, target)
                     self._apply_tier_reference()
                     try:
                         self._workbook.align_statut(
@@ -759,19 +677,14 @@ class ApdFourStagePipeline:
             read_readable_decisions,
         )
 
-        decisions = read_readable_decisions(
-            self.readable_path, tier_reference=self._tier_reference
-        )
+        decisions = read_readable_decisions(self.readable_path)
         applied = 0
         for decision in decisions:
             if decision.filename.startswith("TIER__") and decision.filename.endswith(".tier"):
                 target = str(decision.tier_alias_target or "").strip()
                 if target:
                     name = decision.filename[len("TIER__") : -len(".tier")]
-                    try:
-                        self._tier_reference.learn_alias(name, target)
-                    except TierReferenceError:
-                        continue
+                    self._tier_reference.learn_alias(name, target)
                     self._apply_tier_reference()
                     try:
                         self._workbook.align_statut(
@@ -796,11 +709,6 @@ class ApdFourStagePipeline:
                     self._tenant_id, derive_document_id(decision.sha256)
                 )
             if line is None and decision.filename:
-                ardoise_invoice = (
-                    decision.filename[len("ARDOISE_") :].removesuffix(".tier")
-                    if decision.filename.startswith("ARDOISE_")
-                    else ""
-                )
                 for candidate in self._store.list_master_lines(self._tenant_id):
                     invoice_name = Path(
                         str(candidate.get("invoice_url") or "")
@@ -809,11 +717,6 @@ class ApdFourStagePipeline:
                         invoice_name == decision.filename
                         or str(candidate.get("label") or "")
                         == decision.filename
-                        or (
-                            ardoise_invoice
-                            and str(candidate.get("invoice_id") or "")
-                            == ardoise_invoice
-                        )
                     ):
                         line = candidate
                         break
@@ -826,61 +729,12 @@ class ApdFourStagePipeline:
             updated = dict(line)
             updated.pop("line_id", None)
             updated["status"] = status
-            selected_token = re.sub(
-                r"[^A-Z0-9]+", "_", str(decision.decision or "").upper()
-            ).strip("_")
-            legacy_token = re.sub(
-                r"[^A-Z0-9]+", "_", str(decision.action or "").upper()
-            ).strip("_")
-            special = {
-                "DEJA_PAYEE_2025",
-                "REPORTER_MOIS_SUIVANT",
-                "IMPAYEE",
-            }
-            if selected_token in special:
-                decision_token = selected_token
-            elif selected_token in {
-                "VALIDE",
-                "EN_ATTENTE",
-                "REJETE",
-            }:
-                decision_token = ""
-            elif not selected_token and legacy_token in special:
-                decision_token = legacy_token
-            else:
-                decision_token = ""
-            if "DEJA_PAYEE" in decision_token:
-                updated["reconciliation_status"] = "DEJA_PAYEE_2025"
-                updated["reconciliation_date"] = (
-                    updated.get("reconciliation_date")
-                    or updated.get("operation_date")
-                )
-                updated["balance_due"] = "0.00"
-                updated["status"] = DocumentStatus.VALIDE.value
-                status = DocumentStatus.VALIDE.value
-            elif "REPORTER_MOIS_SUIVANT" in decision_token:
-                updated["report"] = "OUI"
-                updated["reconciliation_status"] = None
-            elif "IMPAYEE" in decision_token:
-                updated["reconciliation_status"] = "IMPAYEE"
-                updated["balance_due"] = updated.get("amount_ttc")
-                updated["status"] = DocumentStatus.VALIDE.value
-                status = DocumentStatus.VALIDE.value
-            elif status == DocumentStatus.VALIDE.value:
+            if status == DocumentStatus.VALIDE.value:
                 updated["reconciliation_status"] = "VALIDE"
-            if decision.exercise_year:
-                updated["exercise_year"] = decision.exercise_year
             if decision.category:
                 try:
                     updated["category"] = DocumentCategory(
                         decision.category
-                    ).value
-                except ValueError:
-                    pass
-            if decision.subcategory:
-                try:
-                    updated["expense_subcategory"] = ExpenseSubCategory(
-                        decision.subcategory
                     ).value
                 except ValueError:
                     pass
@@ -903,8 +757,6 @@ class ApdFourStagePipeline:
                 )
             if decision.fiscal_year_target:
                 updated["fiscal_year_target"] = decision.fiscal_year_target
-            if decision.exercise_year:
-                updated["exercise_year"] = decision.exercise_year
             if decision.deferred_month:
                 updated["deferred_month_override"] = (
                     None
@@ -916,7 +768,6 @@ class ApdFourStagePipeline:
             changed = status != str(line.get("status") or "").strip().upper()
             for key in (
                 "category",
-                "expense_subcategory",
                 "payment_source",
                 "counterparty_account",
                 "fiscal_year_target",
@@ -1000,14 +851,6 @@ class ApdFourStagePipeline:
             category = DocumentCategory(category_text)
         except ValueError:
             category = DocumentCategory.DIVERS_A_CLASSER
-        if contains_client_invoice_reference(
-            updated.get("invoice_id"),
-            updated.get("counterparty"),
-            row.nom_fichier,
-        ):
-            category = DocumentCategory.VENTES_CLIENTS
-            updated["category"] = category.value
-            updated["expense_subcategory"] = None
         candidates = [
             self._a_completer_dir / row.nom_fichier,
             self._tenant_dir / row.nom_fichier,
@@ -1023,16 +866,8 @@ class ApdFourStagePipeline:
         try:
             destination = _move(
                 source,
-                validated_destination(
-                    self._tree,
-                    source.name,
-                    category=category,
-                    document_type=str(updated.get("document_type") or "FACTURE"),
-                    invoice_number=str(
-                        updated.get("invoice_id") or source.stem
-                    ),
-                    label=str(updated.get("counterparty") or ""),
-                ),
+                self._tree.category_dir(FolderState.VALIDE_PRET_FEC, category)
+                / source.name,
             )
         except OSError:
             return
@@ -1096,55 +931,15 @@ class ApdFourStagePipeline:
                 row.get("counterparty") or row.get("supplier") or ""
             ).strip()
             label = str(row.get("label") or "").strip()
-            invoice_id = str(row.get("invoice_id") or "").strip()
-            document_type = str(row.get("document_type") or "").strip()
-            invoice_url = str(row.get("invoice_url") or "").strip()
-            piece_pdf = str(row.get("piece_pdf") or "").strip()
+            record = tiers.resolve(name) or tiers.resolve(label)
+            if record is None:
+                continue
             line = self._store.get_line(self._tenant_id, line_id)
             if line is None:
                 continue
             updated = dict(line)
             updated.pop("line_id", None)
-            is_bank = document_type.upper() in {"OFX", "QFX"} or line_id.upper().startswith(
-                "OFX-"
-            )
-            client_sale = contains_client_invoice_reference(
-                name, label, invoice_id, invoice_url, piece_pdf
-            )
-            record = tiers.resolve(name) or tiers.resolve(label)
-            guard = authoritative_supplier(
-                name, label, invoice_id, invoice_url, piece_pdf
-            )
-            if guard is not None:
-                record = tiers.resolve(guard) or record
-            if client_sale:
-                canonical = (
-                    record.canonical
-                    if record is not None and record.role == "CLIENT"
-                    else name
-                )
-                updated["counterparty"] = canonical or name
-                updated["category"] = CLIENT_SALES_CATEGORY
-                updated["expense_subcategory"] = None
-                updated["is_classified_marker"] = (
-                    f"TIER:{canonical or 'CLIENT'}:CLIENT"
-                )
-            elif is_bank and is_remise_encaissement(label):
-                updated["counterparty"] = CLIENTS_ENCAISSEMENT_GROUPE
-                updated["category"] = CLIENT_SALES_CATEGORY
-                updated["expense_subcategory"] = None
-                updated["is_classified_marker"] = (
-                    f"TIER:{CLIENTS_ENCAISSEMENT_GROUPE}:CLIENT"
-                )
-            elif is_bank and (
-                bank_tier_defaults(label=label, counterparty=name)[0]
-                == VIREMENT_A_QUALIFIER
-            ):
-                updated["counterparty"] = VIREMENT_A_QUALIFIER
-                updated["is_classified_marker"] = "A_QUALIFIER"
-            elif record is None:
-                continue
-            elif record.role == "INTERNE_EXCLUS":
+            if record.role == "INTERNE_EXCLUS":
                 updated["category"] = DocumentCategory.DIVERS_A_CLASSER.value
                 updated["is_classified_marker"] = "INTERNE_EXCLUS"
             else:
@@ -1176,9 +971,9 @@ class ApdFourStagePipeline:
             return 0
         tiers = self._tier_reference
         rows = self._store.list_master_lines(self._tenant_id)
-        unknown = tiers.unknown_tier_entries(rows)
+        unknown = tiers.unknown_tiers(rows)
         written = 0
-        for name, _line in unknown:
+        for name in unknown:
             safe_name = str(name).replace("/", "_").replace("\\", "_").strip()
             if not safe_name:
                 continue
@@ -1213,56 +1008,7 @@ class ApdFourStagePipeline:
         except Exception:  # noqa: BLE001 - mirror is best effort
             return
 
-    def _sync_gmail(self) -> dict[str, Any]:
-        """Pull the director's Gmail attachments before any calculation."""
-        try:
-            from services.gmail_imap_sync_service import GmailImapSyncService
-
-            service = GmailImapSyncService(
-                self._tenant_id,
-                store=self._store,
-                root=self._tree.root,
-                classify_messages=True,
-                ingest_for_classification=True,
-            )
-            report = service.sync()
-            return {
-                "connected": report.connected,
-                "messages_scanned": report.messages_scanned,
-                "attachments_staged": report.attachments_staged,
-                "pdf_attached": list(report.pdf_attached),
-                "pdf_missing": list(report.pdf_missing),
-                "labels_synced": report.labels_synced,
-                "errors": list(report.errors),
-                "skipped": list(report.skipped),
-            }
-        except Exception as exc:  # noqa: BLE001 - Gmail never blocks the pipeline
-            return {"error": f"{type(exc).__name__}: {exc}"}
-
-    def _onedrive_bridge(self):
-        from services.onedrive_accounting_bridge_service import (
-            OneDriveAccountingBridge,
-        )
-
-        return OneDriveAccountingBridge(
-            self._tenant_id,
-            root=self._root,
-            export_dir=self._export_dir,
-        )
-
-    def pull_from_onedrive(self) -> tuple[Path, ...]:
-        """Merge the director's OneDrive edits before any local write."""
-        try:
-            from services.onedrive_accounting_bridge_service import (
-                pull_from_onedrive,
-            )
-
-            return pull_from_onedrive(self._tenant_id, root=self._root)
-        except Exception:  # noqa: BLE001 - OneDrive never blocks a stage
-            return ()
-
     def run_stage(self, stage: int) -> StageReport:
-        self.pull_from_onedrive()
         if stage not in STAGE_NAMES:
             raise ApdPipelineError("INVALID_STAGE", repr(stage))
         dispatch = {
@@ -1271,21 +1017,9 @@ class ApdFourStagePipeline:
             3: self.stage3_ventilation_and_coherence,
             4: self.stage4_simulations,
         }
-        # P27-septies - publish the merged local edits after the stage.
-        bridge = self._onedrive_bridge()
-        if stage == 1:
-            self._sync_gmail()
         self._tier_reference.bootstrap()
         self._apply_tier_reference()
         report = dispatch[stage]()
-        try:
-            # P27-decies - the next stage starts by pulling OneDrive; write the
-            # authoritative readable view last so enriched dropdowns and
-            # resolved rows are never overwritten by a stale remote copy.
-            self._write_readable_views()
-            bridge.push_director_files()
-        except Exception:  # noqa: BLE001 - OneDrive never blocks a stage
-            pass
         self._last_reports[stage] = report
         return report
 
@@ -1295,22 +1029,12 @@ class ApdFourStagePipeline:
         stages: Iterable[int] = (1, 2, 3, 4),
         pause: Callable[[int], None] | None = None,
     ) -> tuple[StageReport, ...]:
-        self.pull_from_onedrive()
         reports: list[StageReport] = []
         selected = tuple(stages)
-        if 1 not in selected:
-            self._sync_gmail()
         for index, stage in enumerate(selected):
             reports.append(self.run_stage(stage))
             if pause is not None and index < len(selected) - 1:
                 pause(stage)
-        # P27-decies - the final readable view is authoritative: it must carry
-        # the enriched contextual dropdowns and no resolved row, whatever the
-        # last OneDrive pull merged locally.
-        try:
-            self._write_readable_views()
-        except Exception:  # noqa: BLE001 - the stage reports are already built
-            pass
         return tuple(reports)
 
     def snapshot(self) -> dict[str, Any]:
@@ -1335,45 +1059,7 @@ class ApdFourStagePipeline:
 
     def stage1_vision_and_mother_table(self) -> StageReport:
         from services.accounting_cleanup_service import run_cleanup
-        from services.apd_p27nonies_repair_service import (
-            repair_p27nonies,
-        )
-        from services.apd_p27quinquies_repair_service import (
-            repair_p27quinquies,
-        )
-        from services.boxtal_paintcar_repair_service import (
-            repair_boxtal_and_paintcar,
-        )
 
-        try:
-            repair_p27nonies(
-                self._store,
-                self._tenant_id,
-                tenant_dir=self._tenant_dir,
-                export_dir=self._export_dir,
-                tier_reference=self._tier_reference,
-                workbook=self._workbook,
-            )
-        except Exception:  # noqa: BLE001 - repair never blocks stage 1
-            pass
-        try:
-            repair_boxtal_and_paintcar(
-                self._store,
-                self._tenant_id,
-                self._tenant_dir,
-                self._export_dir,
-            )
-        except Exception:  # noqa: BLE001 - repair never blocks stage 1
-            pass
-        try:
-            repair_p27quinquies(
-                self._store,
-                self._tenant_id,
-                self._tenant_dir,
-                self._export_dir,
-            )
-        except Exception:  # noqa: BLE001 - repair never blocks stage 1
-            pass
         run_cleanup(
             self._store,
             self._tenant_id,
@@ -1382,17 +1068,6 @@ class ApdFourStagePipeline:
         )
         self._repair_stale_lock()
         human_applied = self.apply_human_decisions()
-        try:
-            repair_p27nonies(
-                self._store,
-                self._tenant_id,
-                tenant_dir=self._tenant_dir,
-                export_dir=self._export_dir,
-                tier_reference=self._tier_reference,
-                workbook=self._workbook,
-            )
-        except Exception:  # noqa: BLE001 - repair never blocks stage 1
-            pass
         decisions = self._collect_evidence_decisions()
         processed = validated = pending = moved = 0
         messages: list[str] = []
@@ -1528,18 +1203,9 @@ class ApdFourStagePipeline:
         decision: EvidenceDecision,
     ) -> tuple[str, str | None]:
         category = decision.category
-        if contains_client_invoice_reference(
-            decision.document_number, decision.supplier, source.name
-        ):
-            category = DocumentCategory.VENTES_CLIENTS
-        destination_dir = validated_destination(
-            self._tree,
-            source.name,
-            category=category,
-            document_type=decision.document_type,
-            invoice_number=decision.document_number,
-            label=decision.supplier,
-        ).parent
+        destination_dir = self._tree.category_dir(
+            FolderState.VALIDE_PRET_FEC, category
+        )
         destination = destination_dir / source.name
         source_resolved = source.resolve()
         try:
@@ -1826,14 +1492,6 @@ class ApdFourStagePipeline:
                     status=decision.status,
                     piece_pdf=piece_rel,
                     rule=decision.rule,
-                    exercise_year=self._exercise_year_for(
-                        line, decision.document_date
-                    ),
-                    source="PIECE_PDF",
-                    label=str(decision.document_number or path.name),
-                    subcategory=str(
-                        decision.expense_subcategory or ""
-                    ),
                     extra=self._readable_extra(
                         sha,
                         line,
@@ -1873,14 +1531,6 @@ class ApdFourStagePipeline:
                     action=action,
                     status=DocumentStatus.EN_ATTENTE,
                     piece_pdf=_tenant_relative(path, self._tenant_dir),
-                    exercise_year=self._exercise_year_for(line),
-                    source="PIECE_PDF",
-                    label=str(
-                        (line or {}).get("invoice_id") or path.stem
-                    ),
-                    subcategory=str(
-                        (line or {}).get("expense_subcategory") or ""
-                    ),
                     extra=self._readable_extra(
                         sha, line, category=category_value
                     ),
@@ -1894,21 +1544,6 @@ class ApdFourStagePipeline:
                 self._tenant_id, derive_document_id(row.sha256)
             )
             if line is None:
-                continue
-            if str(line.get("status") or "").upper() == (
-                DocumentStatus.REJETE.value
-            ):
-                continue
-            if row.nom_fichier.startswith("TIER__") and row.nom_fichier.endswith(
-                ".tier"
-            ):
-                tier_name = row.nom_fichier[
-                    len("TIER__") : -len(".tier")
-                ]
-                if self._tier_reference.resolve(tier_name) is not None:
-                    continue
-                # Unknown tiers are emitted below as one aggregated line for
-                # all their bank operations (date range + summed TTC).
                 continue
             status = str(row.statut or DocumentStatus.EN_ATTENTE.value).upper()
             if status == DocumentStatus.VALIDE.value:
@@ -1945,22 +1580,6 @@ class ApdFourStagePipeline:
                     piece_pdf=self._piece_rel_for_sha(
                         row.sha256, self._tenant_dir / row.nom_fichier
                     ),
-                    exercise_year=self._exercise_year_for(line),
-                    source=(
-                        "BANQUE_OFX"
-                        if row.nom_fichier.upper().startswith(
-                            ("TIER__", "INSTRUMENT__")
-                        )
-                        else "PIECE_PDF"
-                    ),
-                    label=str(
-                        line.get("invoice_id")
-                        or line.get("label")
-                        or row.nom_fichier
-                    ),
-                    subcategory=str(
-                        line.get("expense_subcategory") or ""
-                    ),
                     extra=self._readable_extra(
                         row.sha256,
                         line,
@@ -1974,12 +1593,10 @@ class ApdFourStagePipeline:
             )
         known = {row.filename for row in rows}
         if not self._enable_tier_workflow:
-            rows.extend(self._overdue_invoice_slate_rows(known))
             return rows
-        all_lines = self._store.list_master_lines(self._tenant_id)
-        for name, line in self._tier_reference.unknown_tier_entries(all_lines):
-            if str(name).strip().upper() == VIREMENT_A_QUALIFIER:
-                continue
+        for name in self._tier_reference.unknown_tiers(
+            self._store.list_master_lines(self._tenant_id)
+        ):
             safe_name = str(name).replace("/", "_").replace("\\", "_").strip()
             if not safe_name:
                 continue
@@ -1989,292 +1606,28 @@ class ApdFourStagePipeline:
             digest = hashlib.sha256(
                 f"tier:{name}".encode("utf-8")
             ).hexdigest()
-            related = [
-                candidate
-                for candidate in all_lines
-                if _fold(candidate.get("counterparty") or "")
-                == _fold(name)
-                or (
-                    not str(candidate.get("counterparty") or "").strip()
-                    and _fold(candidate.get("label") or "") == _fold(name)
-                )
-            ] or [line]
-            dates: list[date] = []
-            total_ttc = Decimal("0.00")
-            labels: list[str] = []
-            bank_evidence = False
-            real_piece: str | None = None
-            has_ht = has_tva = False
-            for candidate in related:
-                raw_date = str(candidate.get("operation_date") or "")[:10]
-                if raw_date:
-                    try:
-                        dates.append(date.fromisoformat(raw_date))
-                    except ValueError:
-                        pass
-                amount = _parse_decimal(candidate.get("amount_ttc"))
-                if amount is None:
-                    amount = _parse_decimal(
-                        candidate.get("debit_amount")
-                        or candidate.get("credit_amount")
-                    )
-                if amount is not None:
-                    total_ttc += abs(amount)
-                label = str(
-                    candidate.get("label")
-                    or candidate.get("invoice_id")
-                    or ""
-                ).strip()
-                if label and label not in labels:
-                    labels.append(label)
-                document_type = str(
-                    candidate.get("document_type") or ""
-                ).upper()
-                if (
-                    document_type in {"OFX", "QFX"}
-                    or str(candidate.get("line_id") or "")
-                    .upper()
-                    .startswith("OFX-")
-                    or candidate.get("debit_amount") not in (None, "")
-                    or candidate.get("credit_amount") not in (None, "")
-                ):
-                    bank_evidence = True
-                if not bank_evidence and real_piece is None:
-                    for key in ("piece_pdf", "invoice_url"):
-                        value = str(candidate.get(key) or "").strip()
-                        if value and "SOURCE_OFX" not in value.upper():
-                            real_piece = value
-                            break
-                if _parse_decimal(candidate.get("amount_ht")) is not None:
-                    has_ht = True
-                if _parse_decimal(candidate.get("amount_tva")) is not None:
-                    has_tva = True
-            document_date = min(dates) if dates else None
-            if len(dates) > 1 and min(dates) != max(dates):
-                date_label = (
-                    f"{min(dates).strftime('%d/%m/%Y')} -> "
-                    f"{max(dates).strftime('%d/%m/%Y')} "
-                    f"({len(related)} op.)"
-                )
-            elif dates:
-                date_label = min(dates).strftime("%d/%m/%Y")
-            else:
-                date_label = ""
-            is_transfer = str(name).strip().upper() == VIREMENT_A_QUALIFIER
-            reason = (
-                "Virement par internet sans tiers identifiable : qualifier "
-                "l'opération en trésorerie interne ou compte courant associé."
-                if is_transfer
-                else (
-                    "Tiers inconnu du référentiel verrouillé : aucun onglet "
-                    "ne sera créé avant autorisation."
-                )
-            )
-            action = (
-                f"Qualifier : {VIREMENT_A_QUALIFIER_SUGGESTION}"
-                if is_transfer
-                else "Choisir un rattachement ALIAS ou créer un nouveau tiers."
-            )
             rows.append(
                 ReadableRow(
                     sha256=digest,
                     filename=filename,
                     supplier=str(name),
-                    document_number=(
-                        labels[0]
-                        if labels
-                        else str(line.get("invoice_id") or line.get("line_id") or "")
-                    ),
-                    document_date=document_date,
-                    amount_ht=total_ttc if not has_ht else None,
-                    amount_tva=Decimal("0.00") if not has_tva else None,
-                    amount_ttc=total_ttc,
-                    category=str(
-                        line.get("category")
-                        or DocumentCategory.DIVERS_A_CLASSER.value
-                    ),
-                    reason=reason,
-                    action=action,
-                    status=DocumentStatus.EN_ATTENTE,
-                    piece_pdf=real_piece,
-                    source="BANQUE_OFX" if bank_evidence else "PIECE_PDF",
-                    label=" | ".join(labels[:3]),
-                    date_label=date_label,
-                    subcategory=str(
-                        line.get("expense_subcategory") or ""
-                    ),
-                    extra={
-                        "payment_source": "BANQUE_PRO",
-                        "counterparty_account": "622600",
-                        "fiscal_year_target": str(self._year),
-                        "deferred_month": "NON",
-                        "report": "NON",
-                        "tier_alias_target": "",
-                    },
-                )
-            )
-        for line in self._store.list_master_lines(self._tenant_id):
-            if str(line.get("counterparty") or "").strip().upper() != VIREMENT_A_QUALIFIER:
-                continue
-            line_id = str(line.get("line_id") or "")
-            filename = f"TIER__{VIREMENT_A_QUALIFIER}__{line_id}.tier"
-            if filename in known:
-                continue
-            digest = hashlib.sha256(
-                f"virement-a-qualifier:{line_id}".encode("utf-8")
-            ).hexdigest()
-            document_date = None
-            raw_date = str(line.get("operation_date") or "")[:10]
-            if raw_date:
-                try:
-                    document_date = date.fromisoformat(raw_date)
-                except ValueError:
-                    document_date = None
-            amount_ttc = _parse_decimal(line.get("amount_ttc"))
-            if amount_ttc is None:
-                amount_ttc = _parse_decimal(
-                    line.get("debit_amount") or line.get("credit_amount")
-                )
-            rows.append(
-                ReadableRow(
-                    sha256=digest,
-                    filename=filename,
-                    supplier=VIREMENT_A_QUALIFIER,
-                    document_number=str(
-                        line.get("label")
-                        or line.get("invoice_id")
-                        or line_id
-                    ),
-                    document_date=document_date,
-                    amount_ht=_parse_decimal(line.get("amount_ht")),
-                    amount_tva=_parse_decimal(line.get("amount_tva")),
-                    amount_ttc=amount_ttc,
-                    category=str(
-                        line.get("category")
-                        or DocumentCategory.DIVERS_A_CLASSER.value
-                    ),
-                    reason=(
-                        "Virement par internet sans tiers identifiable : "
-                        "qualifier l'opération en trésorerie interne ou compte "
-                        "courant associé."
-                    ),
-                    action=f"Qualifier : {VIREMENT_A_QUALIFIER_SUGGESTION}",
-                    status=DocumentStatus.EN_ATTENTE,
-                    piece_pdf=None,
-                    source="BANQUE_OFX",
-                    label=str(line.get("label") or line_id),
-                    date_label=(
-                        document_date.strftime("%d/%m/%Y")
-                        if document_date is not None
-                        else ""
-                    ),
-                    subcategory=str(
-                        line.get("expense_subcategory") or ""
-                    ),
-                    extra={
-                        "payment_source": "BANQUE_PRO",
-                        "counterparty_account": "622600",
-                        "fiscal_year_target": str(self._year),
-                        "deferred_month": "NON",
-                        "report": "NON",
-                        "tier_alias_target": "",
-                    },
-                )
-            )
-        for instrument in self._unmatched_instruments:
-            filename = f"INSTRUMENT__{instrument.line_id}.tier"
-            if filename in known:
-                continue
-            digest = hashlib.sha256(
-                f"instrument:{instrument.line_id}".encode("utf-8")
-            ).hexdigest()
-            document_date = None
-            raw_date = str(instrument.operation_date or "")[:10]
-            if raw_date:
-                try:
-                    document_date = date.fromisoformat(raw_date)
-                except ValueError:
-                    document_date = None
-            remise = is_remise_encaissement(instrument.label)
-            supplier = (
-                CLIENTS_ENCAISSEMENT_GROUPE
-                if remise
-                else INSTRUMENT_A_QUALIFIER
-            )
-            number = remise_number(instrument.label)
-            reason_text = (
-                f"LCR / Chèque de {instrument.amount} € du "
-                f"{instrument.operation_date} sans facture correspondante : "
-                "sélectionner le Fournisseur/Client concerné."
-            )
-            if remise and number:
-                matched_total = Decimal("0.00")
-                matched_numbers: list[str] = []
-                for candidate in self._store.list_master_lines(
-                    self._tenant_id
-                ):
-                    if str(candidate.get("category") or "") != (
-                        DocumentCategory.VENTES_CLIENTS.value
-                    ):
-                        continue
-                    reference = str(
-                        candidate.get("reconciliation_reference") or ""
-                    )
-                    if remise_number(reference) != number:
-                        continue
-                    status = str(
-                        candidate.get("reconciliation_status") or ""
-                    ).upper()
-                    if status and status not in SLATE_RESOLVED_STATUSES:
-                        continue
-                    try:
-                        matched_total += abs(
-                            Decimal(str(candidate.get("amount_ttc") or "0"))
-                        )
-                    except Exception:  # noqa: BLE001
-                        continue
-                    invoice_id = str(candidate.get("invoice_id") or "").strip()
-                    if invoice_id:
-                        matched_numbers.append(invoice_id)
-                reason_text = remittance_explanation(
-                    f"REMISE {number}",
-                    instrument.amount,
-                    matched_total,
-                    sorted(set(matched_numbers)),
-                )
-            rows.append(
-                ReadableRow(
-                    sha256=digest,
-                    filename=filename,
-                    supplier=supplier,
-                    document_number=instrument.label,
-                    document_date=document_date,
+                    document_number="",
+                    document_date=None,
                     amount_ht=None,
                     amount_tva=None,
-                    amount_ttc=instrument.amount,
-                    category=(
-                        DocumentCategory.VENTES_CLIENTS
-                        if remise
-                        else DocumentCategory.DIVERS_A_CLASSER
+                    amount_ttc=None,
+                    category=DocumentCategory.DIVERS_A_CLASSER,
+                    reason=(
+                        "Tiers inconnu du r?f?rentiel verrouill? : aucun onglet "
+                        "ne sera cr?? avant autorisation."
                     ),
-                    reason=reason_text,
                     action=(
-                        "Choisir le tiers concerné ou déposer la facture "
-                        "manquante."
+                        "Choisir un rattachement ALIAS ou cr?er un nouveau tiers."
                     ),
                     status=DocumentStatus.EN_ATTENTE,
-                    source="BANQUE_OFX",
-                    label=instrument.label,
-                    date_label=(
-                        document_date.strftime("%d/%m/%Y")
-                        if document_date is not None
-                        else ""
-                    ),
                     extra={
                         "payment_source": "BANQUE_PRO",
-                        "counterparty_account": (
-                            "411000" if remise else "622600"
-                        ),
+                        "counterparty_account": "622600",
                         "fiscal_year_target": str(self._year),
                         "deferred_month": "NON",
                         "report": "NON",
@@ -2282,99 +1635,7 @@ class ApdFourStagePipeline:
                     },
                 )
             )
-        rows.extend(self._overdue_invoice_slate_rows(known))
         return rows
-
-    def _overdue_invoice_slate_rows(self, known: set[str]) -> list[ReadableRow]:
-        """P27-septies - the overdue-invoice slate (ardoise).
-
-        A customer invoice older than 62 days that is still unreconciled is
-        never silently used to fill a much later remittance. It is exposed in
-        ``_A_COMPLETER.xlsx`` with an explicit three-way question.
-        """
-        rows = self._store.list_master_lines(self._tenant_id)
-        bank_dates = [
-            parse_iso_date(row.get("operation_date"))
-            for row in rows
-            if str(row.get("document_type") or "").upper() in {"OFX", "QFX"}
-            or str(row.get("line_id") or "").upper().startswith("OFX-")
-        ]
-        observed = [value for value in bank_dates if value is not None]
-        reference_date = max(observed) if observed else date.today()
-        slate: list[ReadableRow] = []
-        for row in rows:
-            if str(row.get("category") or "") != (
-                DocumentCategory.VENTES_CLIENTS.value
-            ):
-                continue
-            if str(row.get("document_type") or "").upper() not in {
-                "CUSTOMER_INVOICE",
-                "SALE",
-                "SALE_INVOICE",
-                "VENTE_CLIENT",
-            }:
-                continue
-            status = str(row.get("reconciliation_status") or "").upper()
-            if status in SLATE_RESOLVED_STATUSES:
-                continue
-            invoice_date = parse_iso_date(row.get("operation_date"))
-            if invoice_date is None or invoice_date < date(2025, 11, 1):
-                continue
-            if (reference_date - invoice_date).days <= 62:
-                continue
-            invoice_id = str(row.get("invoice_id") or "").strip()
-            if not invoice_id:
-                continue
-            filename = f"ARDOISE_{invoice_id}.tier"
-            if filename in known or filename in {
-                item.filename for item in slate
-            }:
-                continue
-            try:
-                amount = Decimal(str(row.get("amount_ttc") or "0")).quantize(
-                    Decimal("0.01")
-                )
-            except Exception:  # noqa: BLE001
-                amount = Decimal("0.00")
-            slate.append(
-                ReadableRow(
-                    sha256=hashlib.sha256(
-                        f"ardoise:{invoice_id}".encode("utf-8")
-                    ).hexdigest(),
-                    filename=filename,
-                    supplier=str(row.get("counterparty") or ""),
-                    document_number=invoice_id,
-                    document_date=invoice_date,
-                    amount_ht=None,
-                    amount_tva=None,
-                    amount_ttc=amount,
-                    category=DocumentCategory.VENTES_CLIENTS,
-                    reason=(
-                        f"Facture {invoice_id} du "
-                        f"{invoice_date.strftime('%d/%m/%Y')} "
-                        f"({amount} TTC) non encaissée à l'échéance : "
-                        "indiquer DEJA_PAYEE_2025 (si soldée), "
-                        "REPORTER_MOIS_SUIVANT (pour la tester sur la remise "
-                        "suivante) ou IMPAYEE"
-                    ),
-                    action=(
-                        "DEJA_PAYEE_2025 / REPORTER_MOIS_SUIVANT / IMPAYEE"
-                    ),
-                    status=DocumentStatus.EN_ATTENTE,
-                    source="PIECE_PDF",
-                    label=invoice_id,
-                    date_label=invoice_date.strftime("%d/%m/%Y"),
-                    extra={
-                        "payment_source": "BANQUE_PRO",
-                        "counterparty_account": "411000",
-                        "fiscal_year_target": str(invoice_date.year),
-                        "deferred_month": "NON",
-                        "report": "NON",
-                        "tier_alias_target": "",
-                    },
-                )
-            )
-        return slate
 
     def _piece_rel_for_sha(self, sha: str, fallback: Path) -> str:
         line = self._store.get_line(self._tenant_id, derive_document_id(sha))
@@ -2399,16 +1660,8 @@ class ApdFourStagePipeline:
     # -- stage 2 ---------------------------------------------------------
 
     def stage2_bank_reconciliation(self) -> StageReport:
-        # P27-septies - reset every LCR lettering that violates the monthly
-        # 30-days-end-of-month maturity before recomputing step 2.
-        try:
-            purged = purge_invalid_lcr_remittances(
-                self._store, self._tenant_id
-            )
-        except Exception:  # noqa: BLE001 - purge never blocks stage 2
-            purged = 0
         imported = 0
-        messages: list[str] = [f"Lettrages LCR hors échéance réinitialisés : {purged}"]
+        messages: list[str] = []
         statements = []
         for path in self._ofx_paths():
             try:
@@ -2438,19 +1691,6 @@ class ApdFourStagePipeline:
             )
         except Exception as exc:  # noqa: BLE001 - customer lettering never blocks
             messages.append(f"LETTRAGE_CLIENTS_IGNORE:{exc}")
-        instrument_reconciled = 0
-        try:
-            instrument_report = reconcile_payment_instruments(
-                self._store, self._tenant_id
-            )
-            self._unmatched_instruments = instrument_report.unmatched
-            instrument_reconciled = len(instrument_report.matched)
-            messages.append(
-                f"LCR/Chèques rapprochés : {instrument_reconciled}, "
-                f"sans facture : {len(instrument_report.unmatched)}."
-            )
-        except Exception as exc:  # noqa: BLE001 - instrument lettering never blocks
-            messages.append(f"LETTRAGE_LCR_CHEQUE_IGNORE:{exc}")
         master = self._export_master_tables()
         workbooks = (
             master.banque_tva_path,
@@ -2465,7 +1705,7 @@ class ApdFourStagePipeline:
             name=STAGE_NAMES[2],
             processed=len(statements),
             imported_ofx=imported,
-            reconciled=reconciled + customer_reconciled + instrument_reconciled,
+            reconciled=reconciled + customer_reconciled,
             workbooks=workbooks,
             messages=tuple(messages),
         )
@@ -2627,34 +1867,6 @@ class ApdFourStagePipeline:
 
     def stage3_ventilation_and_coherence(self) -> StageReport:
         human_applied = self.apply_human_decisions()
-        try:
-            from services.apd_p27nonies_repair_service import (
-                repair_p27nonies,
-            )
-
-            repair_p27nonies(
-                self._store,
-                self._tenant_id,
-                tenant_dir=self._tenant_dir,
-                export_dir=self._export_dir,
-                tier_reference=self._tier_reference,
-                workbook=self._workbook,
-            )
-        except Exception:  # noqa: BLE001 - repair never blocks stage 3
-            pass
-        try:
-            from services.apd_p27quinquies_repair_service import (
-                repair_p27quinquies,
-            )
-
-            repair_p27quinquies(
-                self._store,
-                self._tenant_id,
-                self._tenant_dir,
-                self._export_dir,
-            )
-        except Exception:  # noqa: BLE001 - repair never blocks stage 3
-            pass
         repaired = self._repair_piece_links()
         self._write_readable_views()
         workbooks = self._refresh_workbooks()
@@ -2688,7 +1900,6 @@ class ApdFourStagePipeline:
             MasterTableExporter,
             PersonalExpenseNoteExporter,
             SupplierLedgerExporter,
-            category_summary_is_mandatory,
         )
         from services.customer_invoice_batch_importer import (
             export_customer_sales_workbook,
@@ -2766,12 +1977,7 @@ class ApdFourStagePipeline:
             pass
         for category in DocumentCategory:
             try:
-                if (
-                    not self._store.list_category_lines(
-                        self._tenant_id, category
-                    )
-                    and not category_summary_is_mandatory(category)
-                ):
+                if not self._store.list_category_lines(self._tenant_id, category):
                     continue
                 paths.append(
                     CategorySummaryExporter(
@@ -2918,10 +2124,6 @@ class ApdFourStagePipeline:
         try:
             from openpyxl import Workbook
 
-            from services.accounting_spreadsheet_export_service import (
-                write_vat_3way_control_sheet,
-            )
-
             workbook = Workbook()
             sheet = workbook.active
             sheet.title = "COHERENCE"
@@ -2947,9 +2149,6 @@ class ApdFourStagePipeline:
                         issue.get("invoice_url", ""),
                     ]
                 )
-            write_vat_3way_control_sheet(
-                workbook, self._store, self._tenant_id
-            )
             path = self._export_dir / _COHERENCE_FILENAME
             temporary = path.with_name(path.name + ".tmp-p22")
             workbook.save(temporary)

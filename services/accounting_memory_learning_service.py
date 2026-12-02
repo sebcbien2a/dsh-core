@@ -283,17 +283,13 @@ class AccountingMemoryLearningService:
         if group:
             return group
         rules = self.load()
-        text_tokens = set(_name_tokens(text))
         for alias, canonical in rules["aliases"].items():
             alias_folded = _fold(alias)
-            alias_tokens = set(_name_tokens(alias))
-            if not alias_folded:
-                continue
-            if (
+            if alias_folded and (
                 alias_folded == folded
                 or alias_folded in folded
                 or folded in alias_folded
-                or (alias_tokens and alias_tokens <= text_tokens)
+                or set(_name_tokens(alias)) <= set(_name_tokens(text))
             ):
                 return str(canonical)
         return text
@@ -320,9 +316,6 @@ class AccountingMemoryLearningService:
             "prefixes": list(getattr(record, "prefixes", ()) or ()),
             "payment_method": str(getattr(record, "payment_method", "") or ""),
             "status": str(getattr(record, "status", "AUTORISE") or "AUTORISE"),
-            "siren": str(getattr(record, "siren", "") or ""),
-            "siret": str(getattr(record, "siret", "") or ""),
-            "iban": list(getattr(record, "iban", ()) or ()),
         }
         for alias in aliases:
             if alias:

@@ -140,8 +140,8 @@ def test_vault_root_env_constant():
     assert VAULT_ROOT_ENV == "OBSIDIAN_VAULT_PATH"
 
 
-def test_default_vault_root_is_workspace_vault():
-    assert DEFAULT_VAULT_ROOT == Path("workspace") / "vault"
+def test_default_vault_root_is_dsh_vault():
+    assert DEFAULT_VAULT_ROOT == Path(r"A:\obsidian\dsh-vault")
 
 
 def test_vault_tree_eight_directories():
@@ -185,8 +185,8 @@ def test_ensure_contained_accepts_child(tmp_path):
     assert ensure_contained(tmp_path, tmp_path / "a" / "b").is_absolute()
 
 
-def test_ensure_contained_rejects_escape():
-    base = Path("workspace") / "vault"
+def test_ensure_contained_rejects_escape(tmp_path):
+    base = tmp_path / "dsh-vault"
     assert err(ensure_contained, base, base / ".." / "etc").code == "PATH_TRAVERSAL"
 
 

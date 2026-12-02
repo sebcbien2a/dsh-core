@@ -1,4 +1,4 @@
-﻿"""Durable multi-tenant accounting store backed by SQLite (P13.1).
+"""Durable multi-tenant accounting store backed by SQLite (P13.1).
 
 One database file holds every tenant; each row carries an indexed ``tenant_id``
 and every query is filtered on it. The class is structurally compatible with the
@@ -47,7 +47,6 @@ _AMOUNT_COLUMNS = frozenset({"Debit", "Credit", "Montantdevise"})
 _LINE_FIELDS = (
     "operation_date",
     "label",
-    "memo",
     "debit_amount",
     "credit_amount",
     "currency",
@@ -75,7 +74,6 @@ _LINE_FIELDS = (
     "tva_dedup_status",
     "fiscal_year_mode",
     "fiscal_year_target",
-    "exercise_year",
     "deferred_month_override",
     "payment_source",
     "counterparty_account",
@@ -103,7 +101,6 @@ _LINE_FIELDS = (
     "report",
 )
 _LINE_MIGRATION_COLUMNS = (
-    ("memo", "TEXT"),
     ("category", "TEXT"),
     ("amount_ht", "TEXT"),
     ("amount_tva", "TEXT"),
@@ -125,7 +122,6 @@ _LINE_MIGRATION_COLUMNS = (
     ("tva_dedup_status", "TEXT"),
     ("fiscal_year_mode", "TEXT"),
     ("fiscal_year_target", "TEXT"),
-    ("exercise_year", "TEXT"),
     ("deferred_month_override", "TEXT"),
     ("payment_source", "TEXT"),
     ("counterparty_account", "TEXT"),
@@ -158,7 +154,6 @@ _P17_LINE_SELECT = (
     " l.hotel_place, l.ht_accommodation, l.ht_breakfast_meals,"
     " l.tva_deductible, l.tva_non_deductible, l.is_classified_marker,"
     " l.tva_dedup_status, l.fiscal_year_mode, l.fiscal_year_target,"
-    " l.exercise_year,"
     " l.deferred_month_override, l.payment_source, l.counterparty_account,"
     " l.payment_method, l.payment_reference, l.purchase_date, l.due_date,"
     " l.fitid, l.remittance_reference, l.client_siret, l.client_vat_number,"
@@ -352,7 +347,6 @@ CREATE TABLE IF NOT EXISTS reconciliation_lines (
     tva_dedup_status TEXT,
     fiscal_year_mode TEXT,
     fiscal_year_target TEXT,
-    exercise_year TEXT,
     deferred_month_override TEXT,
     payment_source TEXT,
     counterparty_account TEXT,
@@ -433,9 +427,6 @@ CREATE TABLE IF NOT EXISTS tier_reference (
     prefixes TEXT NOT NULL DEFAULT '',
     payment_method TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'AUTORISE',
-    siren TEXT NOT NULL DEFAULT '',
-    siret TEXT NOT NULL DEFAULT '',
-    iban TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (tenant_id, canonical)
 );
@@ -486,16 +477,6 @@ class SqliteAccountingStore:
                 "ALTER TABLE counterparty_payment_rules"
                 " ADD COLUMN fallback_methods TEXT NOT NULL DEFAULT ''"
             )
-        tier_columns = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(tier_reference)")
-        }
-        for name in ("siren", "siret", "iban"):
-            if name not in tier_columns:
-                conn.execute(
-                    f"ALTER TABLE tier_reference ADD COLUMN {name}"
-                    " TEXT NOT NULL DEFAULT ''"
-                )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reconciliation_lines_category"
             " ON reconciliation_lines (tenant_id, category)"
@@ -647,7 +628,7 @@ class SqliteAccountingStore:
             " ON d.tenant_id = l.tenant_id AND d.line_id = l.line_id"
         )
         select = (
-            "SELECT l.line_id AS line_id, l.operation_date, l.label, l.memo, l.debit_amount,"
+            "SELECT l.line_id AS line_id, l.operation_date, l.label, l.debit_amount,"
             " l.credit_amount, l.currency, l.counterparty,"
             f" COALESCE(d.invoice_id, l.invoice_id) AS invoice_id, l.invoice_url,"
             " COALESCE(l.category, '') AS category,"
@@ -827,10 +808,6 @@ class SqliteAccountingStore:
             " l.piece_pdf, l.already_paid_on_invoice,"
             " l.origin_document_number, l.origin_document_date,"
             " l.is_refacturation_pair,"
-            " l.reconciliation_status, l.reconciliation_date,"
-            " l.reconciliation_reference, l.reconciliation_amount,"
-            " l.balance_due, l.fitid, l.payment_reference,"
-            " l.remittance_reference,"
             f" {raw_status} AS raw_status, d.action AS decision_action,"
             " d.invoice_id AS decision_invoice_id, d.debit_account, d.credit_account"
         )
@@ -878,25 +855,19 @@ class SqliteAccountingStore:
             str(fields.get("prefixes") or ""),
             str(fields.get("payment_method") or ""),
             str(fields.get("status") or "AUTORISE"),
-            str(fields.get("siren") or ""),
-            str(fields.get("siret") or ""),
-            str(fields.get("iban") or ""),
             _now(),
         )
         with closing(self._connect()) as conn, conn:
             conn.execute(
                 "INSERT INTO tier_reference"
                 " (tenant_id, canonical, role, category, subcategory, aliases,"
-                " prefixes, payment_method, status, siren, siret, iban,"
-                " updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " prefixes, payment_method, status, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(tenant_id, canonical) DO UPDATE SET"
                 " role=excluded.role, category=excluded.category,"
                 " subcategory=excluded.subcategory, aliases=excluded.aliases,"
                 " prefixes=excluded.prefixes, payment_method=excluded.payment_method,"
-                " status=excluded.status, siren=excluded.siren,"
-                " siret=excluded.siret, iban=excluded.iban,"
-                " updated_at=excluded.updated_at",
+                " status=excluded.status, updated_at=excluded.updated_at",
                 values,
             )
 
@@ -920,15 +891,6 @@ class SqliteAccountingStore:
                 (tenant_id, str(canonical)),
             ).fetchone()
         return dict(row) if row is not None else None
-
-    def delete_tier_reference(self, tenant_id: str, canonical: str) -> bool:
-        validate_tenant_id(tenant_id)
-        with closing(self._connect()) as conn, conn:
-            cursor = conn.execute(
-                "DELETE FROM tier_reference WHERE tenant_id = ? AND canonical = ?",
-                (tenant_id, str(canonical)),
-            )
-            return cursor.rowcount > 0
 
     def arbitrate(self, tenant_id: str, line_id: str, decision: dict[str, Any]) -> None:
         """Persist the HITL decision for a line, atomically and only once."""
@@ -1476,7 +1438,7 @@ class SqliteAccountingStore:
             " ON d.tenant_id = l.tenant_id AND d.line_id = l.line_id"
         )
         select = (
-            "SELECT l.line_id AS line_id, l.operation_date, l.label, l.memo, l.debit_amount,"
+            "SELECT l.line_id AS line_id, l.operation_date, l.label, l.debit_amount,"
             " l.credit_amount, l.currency, l.counterparty,"
             f" {invoice} AS invoice_id, l.invoice_url,"
             " COALESCE(l.category, '') AS category,"

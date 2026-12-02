@@ -1,13 +1,16 @@
-{
+﻿{
   "mcpServers": {
-    "dsh_skills": {
+    "dsh-memory-4d": {
       "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
-      "args": [
-        "A:\\dsh-core\\mcp_skills.py"
-      ],
+      "args": ["A:\\dsh-core\\mcp_memory_4d.py"],
       "env": {
-        "PYTHONPATH": "A:\\dsh-core"
+        "OBSIDIAN_VAULT_ROOT": "A:\\obsidian",
+        "QDRANT_URL": "http://localhost:6333"
       }
+    },
+    "dsh-skills": {
+      "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
+      "args": ["A:\\dsh-core\\mcp_skills.py"]
     }
   }
 }

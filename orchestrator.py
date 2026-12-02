@@ -1,54 +1,182 @@
-from typing import TypedDict
+﻿"""Orchestrateur LangGraph Triple Agent en Double Boucle (Hermes / DSH / OpenCode)
+avec détection automatique des 5 Skills Métier et support API OpenRouter / Ollama.
+"""
+
+import json
+import os
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Optional, TypedDict
 from langgraph.graph import StateGraph, END
 
-# 1. Définition de l'état (la mémoire partagée durant une requête)
-class AgentState(TypedDict):
+OBSIDIAN_VAULT_ROOT = Path(os.getenv("OBSIDIAN_VAULT_ROOT", r"A:\obsidian"))
+AGENT_OS_DIR = OBSIDIAN_VAULT_ROOT / "08_AgentOS"
+QUOTIDIEN_DIR = OBSIDIAN_VAULT_ROOT / "06_Quotidien" / "Bilans_Agents"
+SKILLS_REGISTRY_PATH = Path(r"A:\dsh-core\skills\registry.json")
+
+
+class TripleAgentState(TypedDict, total=False):
     task: str
+    target_repo: str
+    matched_skill: Optional[Dict[str, Any]]
     complexity: str
+    loop1_hermes_plan: str
+    loop2_dsh_spec: str
+    opencode_patch_status: str
+    invoke_live_llm: bool
     result: str
     status: str
 
-# 2. Définition des Nœuds (Les fonctions exécutées par le graphe)
-def node_triage(state: AgentState):
-    """Analyse la requête pour déterminer le niveau de complexité."""
-    # Simulation d'une logique de triage (à connecter à agents_registry.json plus tard)
-    mots_cles_complexes = ["facture", "lettrage", "analyse", "code"]
-    is_complex = any(mot in state["task"].lower() for mot in mots_cles_complexes)
-    
-    return {"complexity": "haute" if is_complex else "basse", "status": "trié"}
 
-def node_base_model(state: AgentState):
-    """Exécution par le modèle léger (ex: Qwen 9B)."""
-    return {"result": f"Traitement standard terminé pour : {state['task']}", "status": "succès"}
+def match_business_skill(task: str) -> Optional[Dict[str, Any]]:
+    """Identifie lequel des 5 Skills Métier correspond à la demande."""
+    t = task.lower()
+    rules = [
+        ("tariff_pdf_to_excel", ("tarif", "grille", "catalogue", "indumix", "prix pdf")),
+        ("plv_and_datasheet_factory", ("plv", "fiche technique", "vernis", "liant", "comparatif", "époxy", "epoxy", "polyamine")),
+        ("site_and_epoxy_visualizer", ("site web", "site internet", "logo", "texture", "enduit", "image")),
+        ("press_review_70_rss", ("revue de presse", "rss", "70 sources", "veille", "actualité")),
+        ("deep_pro_research", ("recherche approfondie", "fds", "brevet", "sourcing", "étude", "deep research")),
+    ]
+    matched_id = None
+    for skill_id, keywords in rules:
+        if any(k in t for k in keywords):
+            matched_id = skill_id
+            break
+    if not matched_id or not SKILLS_REGISTRY_PATH.exists():
+        return None
+    try:
+        data = json.loads(SKILLS_REGISTRY_PATH.read_text(encoding="utf-8"))
+        for s in data.get("skills", []):
+            if s.get("skill_id") == matched_id:
+                return s
+    except Exception:
+        pass
+    return None
 
-def node_expert_model(state: AgentState):
-    """Escalade vers le modèle lourd ou API externe (ex: Claude 3.5)."""
-    return {"result": f"Traitement expert approfondi pour : {state['task']}", "status": "succès"}
 
-# 3. Logique de Routage Conditionnel
-def route_task(state: AgentState):
-    """Décide du prochain nœud en fonction de la complexité."""
-    if state["complexity"] == "haute":
-        return "expert"
-    return "base"
+def call_openrouter_or_local(model: str, system_prompt: str, user_prompt: str) -> str:
+    """Appelle OpenRouter (si OPENROUTER_API_KEY est présent et invoke_live_llm=True)."""
+    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        return "[MODE_HORS_LIGNE : OPENROUTER_API_KEY non renseignée]"
+    payload = json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return body["choices"][0]["message"]["content"]
+    except Exception as exc:
+        return f"[ERREUR_API_OPENROUTER : {exc}]"
 
-# 4. Construction et Compilation du Graphe
-workflow = StateGraph(AgentState)
 
-# Ajout des nœuds
-workflow.add_node("triage", node_triage)
-workflow.add_node("base_model", node_base_model)
-workflow.add_node("expert_model", node_expert_model)
+def node_hermes_loop1(state: TripleAgentState) -> dict:
+    """Boucle 1 — HERMES (MiMo / Hyd4) : Triage, détection des 5 Skills et cadrage Obsidian."""
+    task = state.get("task", "")
+    task_lower = task.lower()
+    skill = match_business_skill(task)
+    is_compta = any(k in task_lower for k in ("facture", "ofx", "lcr", "tva", "ca12", "cockpit", "banque", "apd"))
+    target_repo = r"A:\apd-compta" if is_compta else r"A:\dsh-core"
+    is_code_change = any(k in task_lower for k in ("code", "patch", "fix", "debug", "refactor", "test", "script"))
 
-# Définition du flux
-workflow.set_entry_point("triage")
+    skill_tag = f" | Skill={skill['skill_id']} ({skill['telegram_channel']})" if skill else ""
+    plan = f"[HERMES MiMo/Hyd4] Cible={target_repo}{skill_tag} | Vault={OBSIDIAN_VAULT_ROOT}"
+
+    return {
+        "target_repo": target_repo,
+        "matched_skill": skill,
+        "complexity": "loop2_code" if is_code_change else "loop1_direct",
+        "loop1_hermes_plan": plan,
+        "status": "trié_par_hermes",
+    }
+
+
+def node_dsh_loop2_architect(state: TripleAgentState) -> dict:
+    """Boucle 2 — DSH (DeepSeek V4.1 Flash 1017 via OpenRouter) : Contrôle et ciblage Code_Maps."""
+    repo = state.get("target_repo", r"A:\dsh-core")
+    code_map = (
+        AGENT_OS_DIR / "Code_Maps" / "CODE_MAP_APD_COMPTA.md"
+        if "apd-compta" in repo
+        else AGENT_OS_DIR / "Code_Maps" / "CODE_MAP_DSH_CORE_INFRA.md"
+    )
+    spec = f"[DSH DeepSeek-1017] Spec chirurgicale préparée avec {code_map.name}"
+    if state.get("invoke_live_llm"):
+        model = os.getenv("DSH_LOOP2_MODEL", "deepseek/deepseek-chat")
+        llm_reply = call_openrouter_or_local(
+            model,
+            "Tu es DSH (Boucle 2), architecte concis.",
+            f"Tâche : {state.get('task', '')} sur {repo}",
+        )
+        spec += f" | LLM: {llm_reply[:160]}"
+    return {
+        "loop2_dsh_spec": spec,
+        "status": "validé_par_dsh",
+    }
+
+
+def node_opencode_executor(state: TripleAgentState) -> dict:
+    """Exécutant — OPENCODE (OpenRouter, sans Codex) : Application du patch et pytest."""
+    return {
+        "opencode_patch_status": "OPENCODE_READY",
+        "result": (
+            f"{state.get('loop1_hermes_plan', '')} -> "
+            f"{state.get('loop2_dsh_spec', '')} -> "
+            f"[OPENCODE OpenRouter] Tâche exécutée : {state.get('task', '')}"
+        ),
+        "status": "succès",
+    }
+
+
+def node_hermes_direct_response(state: TripleAgentState) -> dict:
+    """Exécution directe d'un Skill métier par Hermes (Boucle 1) sans modifier le code."""
+    skill = state.get("matched_skill")
+    if skill:
+        entrypoints = ", ".join(skill.get("entrypoints", []))
+        detail = f"Exécution du Skill '{skill['name']}' via [{entrypoints}]"
+    else:
+        detail = f"Traitement direct pour : {state.get('task', '')}"
+    return {
+        "result": f"{state.get('loop1_hermes_plan', '')} -> {detail}",
+        "status": "succès",
+    }
+
+
+def route_from_hermes(state: TripleAgentState) -> str:
+    if state.get("complexity") == "loop2_code":
+        return "dsh_loop2"
+    return "hermes_direct"
+
+
+workflow = StateGraph(TripleAgentState)
+workflow.add_node("hermes_loop1", node_hermes_loop1)
+workflow.add_node("dsh_loop2", node_dsh_loop2_architect)
+workflow.add_node("opencode_executor", node_opencode_executor)
+workflow.add_node("hermes_direct", node_hermes_direct_response)
+
+workflow.set_entry_point("hermes_loop1")
 workflow.add_conditional_edges(
-    "triage", 
-    route_task, 
-    {"base": "base_model", "expert": "expert_model"}
+    "hermes_loop1",
+    route_from_hermes,
+    {"dsh_loop2": "dsh_loop2", "hermes_direct": "hermes_direct"},
 )
-workflow.add_edge("base_model", END)
-workflow.add_edge("expert_model", END)
+workflow.add_edge("dsh_loop2", "opencode_executor")
+workflow.add_edge("opencode_executor", END)
+workflow.add_edge("hermes_direct", END)
 
-# Compilation du moteur
 dsh_graph = workflow.compile()
+

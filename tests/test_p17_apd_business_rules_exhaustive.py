@@ -36,7 +36,6 @@ from schemas.folder_state_schema import (
     MissingFieldEnum,
     PaymentSource,
     TvaDedupStatus,
-    expense_subcategory_folder_name,
     classify_marker,
     counterparty_account_for_payment_source,
     normalize_payment_source,
@@ -325,7 +324,7 @@ def test_manual_fetch_triggers_pipeline_and_valide_mail_mirror(tmp_path):
         tmp_path
         / TENANT
         / "03_VALIDE_PRET_FEC"
-        / "FACTURES_FOURNISSEURS"
+        / "FRAIS_GENERAUX"
         / "facture.pdf"
     ).is_file()
     line = store.get_line(TENANT, derive_document_id(digest))
@@ -409,8 +408,6 @@ def test_expense_subcategory_contract_and_missing_fields():
         "INFORMATIQUE_WEB",
         "HONORAIRES_JURIDIQUES",
         "FRAIS_REPRESENTATION_PRESIDENT",
-        "PROMOTION_CADEAUX_PUBLICITE",
-        "ASSURANCES_SOCIETE",
     ]
     assert MissingFieldEnum.INVITE_RESTAURANT.value == "invite_restaurant"
     assert MissingFieldEnum.LIEU_RESTAURANT.value == "lieu_restaurant"
@@ -433,7 +430,7 @@ def test_expense_subcategory_physical_folders_under_03_and_04(tmp_path):
             directory = tree.expense_subcategory_dir(state, subcategory)
             assert directory.is_dir()
             assert directory.parent.name == GENERAL.value
-            assert directory.name == expense_subcategory_folder_name(subcategory)
+            assert directory.name == subcategory.value
 
 
 def test_expense_export_creates_global_and_four_subtables(tmp_path):
@@ -446,13 +443,13 @@ def test_expense_export_creates_global_and_four_subtables(tmp_path):
     assert set(report.subtable_paths) == set(ExpenseSubCategory)
     for subcategory, path in report.subtable_paths.items():
         assert path.is_file()
-        assert path.parent.name == expense_subcategory_folder_name(subcategory)
+        assert path.parent.name == subcategory.value
         assert path.parent.parent.name == GENERAL.value
         assert header_of(path) == EXPENSE_SUBCATEGORY_HEADERS[subcategory]
         assert report.subcategory_counts[subcategory] == 1
         folder_03, folder_04 = report.subfolders[subcategory]
-        assert folder_03.name == expense_subcategory_folder_name(subcategory)
-        assert folder_04.name == expense_subcategory_folder_name(subcategory)
+        assert folder_03.name == subcategory.value
+        assert folder_04.name == subcategory.value
 
 
 def test_restaurant_subtable_has_invite_and_place_columns(tmp_path):
@@ -1268,7 +1265,7 @@ def test_personal_expense_is_validated_without_pro_bank_match(tmp_path):
     ws = load_workbook(ledger).active
     entry = [cell.value for cell in ws[2]]
     assert entry[1] == "FACTURE"
-    assert entry[11] == "HORS_PERIMETRE"
+    assert entry[7] == "HORS_PERIMETRE"
     text = " ".join(
         str(cell.value or "")
         for row in ws.iter_rows()

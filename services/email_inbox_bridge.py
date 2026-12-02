@@ -250,15 +250,9 @@ class EmailIngestionReport:
 class MailClient(Protocol):
     """Injected IMAP/Gmail client (fake clients only need these methods)."""
 
-    def reset(self) -> None:
-        """Drop the cached connection; the next command reconnects lazily."""
-        self._connection = None
-
     def ensure_folder(self, folder: str) -> None: ...
 
-    def list_messages(
-        self, folder: str, *, limit: int | None = None
-    ) -> list[EmailMessage]: ...
+    def list_messages(self, folder: str) -> list[EmailMessage]: ...
 
     def move_message(
         self, message_id: str, source_folder: str, target_folder: str
@@ -405,38 +399,24 @@ class ImapMailClient:
             self._connection.login(self.username, self.password)
         return self._connection
 
-    def reset(self) -> None:
-        """Drop the cached connection; the next command reconnects lazily."""
-        self._connection = None
-
     def ensure_folder(self, folder: str) -> None:
         try:
             self.connection.create(folder)
         except imaplib.IMAP4.error:
             return
-        except Exception:  # noqa: BLE001 - timeout / throttled session
-            self.reset()
-            return
 
-    def list_messages(
-        self, folder: str, *, limit: int | None = None
-    ) -> list[EmailMessage]:
+    def list_messages(self, folder: str) -> list[EmailMessage]:
         # BODY.PEEK keeps the \Seen flag untouched: a dry-run must never mark
         # a Gmail message as read. The client also never issues DELETE/EXPUNGE.
         status, _ = self.connection.select(folder, readonly=True)
         if status != "OK":
             return []
-        status, data = self.connection.uid("SEARCH", None, "ALL")
+        status, data = self.connection.search(None, "ALL")
         if status != "OK":
             return []
-        uids = data[0].split()
-        if limit is not None and limit >= 0:
-            uids = uids[-limit:] if limit else []
         messages: list[EmailMessage] = []
-        for uid in uids:
-            status, payload = self.connection.uid(
-                "FETCH", uid, "(BODY.PEEK[])"
-            )
+        for uid in data[0].split():
+            status, payload = self.connection.fetch(uid, "(BODY.PEEK[])")
             if status != "OK" or not payload:
                 continue
             raw = payload[0]
@@ -455,14 +435,11 @@ class ImapMailClient:
     def move_message(
         self, message_id: str, source_folder: str, target_folder: str
     ) -> None:
-        """Move one message to another Gmail label (never delete the mail).
+        """Mirror one message to another label without ever deleting it.
 
         Gmail supports the IMAP ``MOVE`` extension. When the server refuses it
-        (or throttles the UID command) we fall back to the explicit sequence
-        required by P27-quater: ``UID COPY`` to the target, removal of the
-        ``\\Inbox`` and ``APD/02_A_COMPLETER`` labels with
-        ``STORE -X-GM-LABELS``, then ``STORE +FLAGS.SILENT \\Deleted`` and
-        ``EXPUNGE``. The message remains archived in ``All Mail``.
+        we deliberately raise instead of falling back to ``COPY`` + ``STORE
+        \\Deleted`` + ``EXPUNGE``: the absolute P20 rule forbids deleting mail.
         """
         self.ensure_folder(target_folder)
         status, _ = self.connection.select(source_folder)
@@ -470,84 +447,13 @@ class ImapMailClient:
             raise EmailInboxBridgeError(
                 "MAIL_FOLDER_UNAVAILABLE", source_folder
             )
-        uid = message_id.encode("ascii")
-        status, _ = self.connection.uid("MOVE", uid, target_folder)
-        if status != "OK":
-            status, _ = self.connection.uid("COPY", uid, target_folder)
-            if status != "OK":
-                raise EmailInboxBridgeError(
-                    "MAIL_MOVE_FAILED", f"{message_id}:{source_folder}"
-                )
-        # Even when UID MOVE succeeds, Gmail may keep the source label in some
-        # throttled sessions. Explicitly remove INBOX / APD/02_A_COMPLETER and
-        # expunge the source copy so the visible counters really decrease.
-        self.connection.select(source_folder)
-        try:
-            self.connection.uid(
-                "STORE",
-                uid,
-                "-X-GM-LABELS",
-                r'(\Inbox "APD/02_A_COMPLETER")',
-            )
-        except imaplib.IMAP4.error:
-            pass
         status, _ = self.connection.uid(
-            "STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"
+            "MOVE", message_id.encode("ascii"), target_folder
         )
-        if status == "OK":
-            self.connection.expunge()
-        elif source_folder.upper() in {"INBOX", "APD/02_A_COMPLETER"}:
+        if status != "OK":
             raise EmailInboxBridgeError(
                 "MAIL_MOVE_FAILED", f"{message_id}:{source_folder}"
             )
-
-    def apply_label(
-        self, message_id: str, source_folder: str, target_folder: str
-    ) -> None:
-        """Copy one UID into another Gmail label (``UID COPY``)."""
-        self.ensure_folder(target_folder)
-        status, _ = self.connection.select(source_folder, readonly=True)
-        if status != "OK":
-            raise EmailInboxBridgeError(
-                "MAIL_FOLDER_UNAVAILABLE", source_folder
-            )
-        status, _ = self.connection.uid(
-            "COPY", message_id.encode("ascii"), target_folder
-        )
-        if status != "OK":
-            raise EmailInboxBridgeError(
-                "MAIL_LABEL_FAILED", f"{message_id}:{target_folder}"
-            )
-
-    def archive_message(
-        self, message_id: str, source_folder: str = INBOX_FOLDER
-    ) -> None:
-        """Remove the ``\\Inbox`` label so the Gmail counter decreases.
-
-        Gmail exposes ``-X-GM-LABELS``; on a server refusing that extension we
-        fall back to the explicitly allowed ``STORE +FLAGS \\Deleted`` then
-        ``EXPUNGE`` archive sequence. The mail stays in ``All Mail`` (archived),
-        it is never purged from the mailbox.
-        """
-        status, _ = self.connection.select(source_folder)
-        if status != "OK":
-            raise EmailInboxBridgeError(
-                "MAIL_FOLDER_UNAVAILABLE", source_folder
-            )
-        uid = message_id.encode("ascii")
-        status, _ = self.connection.uid(
-            "STORE", uid, "-X-GM-LABELS", r"(\Inbox)"
-        )
-        if status == "OK":
-            return
-        status, _ = self.connection.uid(
-            "STORE", uid, "+FLAGS", r"(\Deleted)"
-        )
-        if status != "OK":
-            raise EmailInboxBridgeError(
-                "MAIL_ARCHIVE_FAILED", message_id
-            )
-        self.connection.expunge()
 
 
 def _part_text(part: Message) -> str:

@@ -1,11 +1,67 @@
-{
-  "ping_qdrant": {
-    "name": "ping_qdrant",
-    "description": "Verifie la disponibilite de la base vectorielle",
-    "triggers": [
-      "ping",
-      "qdrant_check"
-    ],
-    "script_path": "A:\\dsh-core\\skills\\ping_qdrant.py"
-  }
+﻿{
+  "schema_version": "2.0.0",
+  "updated_at": "2026-11-12",
+  "orchestrator": "HERMES (MiMo-V2.6-Pro / HYD4)",
+  "architect": "DSH (DeepSeek V4.1 Flash 1017)",
+  "executor": "OpenCode (OpenRouter)",
+  "skills": [
+    {
+      "skill_id": "tariff_pdf_to_excel",
+      "name": "Mise à jour Tarifs Excel Groupés depuis PDF Fournisseurs",
+      "domain": "04_Domaines/Paintcar_Porphis",
+      "telegram_channel": "Canal_1_Tarifs_Achats",
+      "entrypoints": [
+        "A:\\dsh-core\\services\\declarative_pdf_service.py",
+        "A:\\apd-compta\\services\\declarative_tarif_service.py",
+        "A:\\apd-compta\\scripts\\translate_supplier_catalog.py"
+      ],
+      "description": "Extrait les grilles tarifaires depuis différents PDF fournisseurs (OptSkill 0-token + Vision), consolide le fichier Excel maître et génère un rapport d'écarts dans Obsidian."
+    },
+    {
+      "skill_id": "plv_and_datasheet_factory",
+      "name": "Générateur de PLV & Fiches Techniques Comparatives (Vernis / Liants)",
+      "domain": "04_Domaines/Paintcar_Porphis",
+      "telegram_channel": "Canal_2_PLV_Fiches_Techniques",
+      "entrypoints": [
+        "A:\\dsh-core\\skills\\plv_generator\\run.py",
+        "A:\\dsh-core\\skills\\plv_inspector\\run.py",
+        "A:\\dsh-core\\skills\\plv_modifier\\run.py",
+        "A:\\apd-compta\\scripts\\export_catalog_pdf.py"
+      ],
+      "description": "Génère, inspecte et modifie des PLV et des fiches techniques comparatives (vernis, liants, résines époxy Bisphénol-A/F, durcisseurs polyamines) au gabarit officiel de la société."
+    },
+    {
+      "skill_id": "site_and_epoxy_visualizer",
+      "name": "Constructeur de Sites Web & Studio Textures Résines Époxy",
+      "domain": "04_Domaines/SEO_Reseaux_Sociaux",
+      "telegram_channel": "Canal_3_Web_Visuels_Epoxy",
+      "entrypoints": [
+        "A:\\apd-compta\\run_site_builder.py",
+        "A:\\dsh-core\\mcp_scrape.py"
+      ],
+      "description": "Analyse la structure d'un site modèle, intègre les logos de la société et génère des mises en situation visuelles par Image-to-Image (ControlNet/Flux) en préservant la vraie texture photo des enduits époxy."
+    },
+    {
+      "skill_id": "press_review_70_rss",
+      "name": "Revue de Presse Automatisée (70 Sources & Générateur RSS)",
+      "domain": "06_Quotidien/Bilans_Agents",
+      "telegram_channel": "Canal_4_Veille_Revue_Presse",
+      "entrypoints": [
+        "A:\\dsh-core\\generate_journal.py",
+        "A:\\dsh-core\\mcp_scrape.py"
+      ],
+      "description": "Agrège 70 sources web via RSS-Bridge/FreshRSS, transforme les sites sans RSS en flux automatisés et rédige la synthèse quotidienne dans Obsidian."
+    },
+    {
+      "skill_id": "deep_pro_research",
+      "name": "Recherche Approfondie Professionnelle (Chimie, Sourcing, Fiscalité)",
+      "domain": "03_Ressources/Systeme_et_Formation",
+      "telegram_channel": "Canal_5_Recherche_Pro_Deep",
+      "entrypoints": [
+        "A:\\dsh-core\\agents\\research_agent.py",
+        "A:\\dsh-core\\mcp_scrape.py"
+      ],
+      "description": "Recherche multi-sources profonde (au-delà de Google SEO) avec mise en cache vectorielle dans Qdrant (research_cache & document_bus) et rapport sourcé dans Obsidian."
+    }
+  ]
 }

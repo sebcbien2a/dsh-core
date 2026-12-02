@@ -40,13 +40,6 @@ from services.ofx_bank_statement_parser import (
     parse_ofx_statement,
 )
 from schemas.payment_method_schema import normalize_counterparty_name
-from services.bank_reconciliation_service import (
-    MAX_REMISE_ENCAISSEMENT_PIECES,
-    MAX_SUBSET_SUM_PIECES,
-    is_transfer_only_client,
-    lcr_invoice_matches_maturity,
-    purge_invalid_lcr_remittances,
-)
 from services.sqlite_accounting_store import validate_tenant_id
 
 _CENT = Decimal("0.01")
@@ -60,23 +53,6 @@ _LEGAL_SUFFIXES = frozenset(
 REMISE = "REMISE"
 VIREMENT = "VIREMENT"
 REMISE_CHEQUES = "REMISE_CHEQUES"
-
-# P27-decies - a client invoice already settled / explicitly resolved must not
-# be re-lettered or reused as filler by a later remittance.
-SETTLED_STATUSES: frozenset[str] = frozenset(
-    {
-        PAID_STATUS,
-        "PAYE",
-        "PAYE_PRELEVE",
-        "REMBOURSE_RAPPROCHE",
-        "SOLDEE",
-        "DEJA_PAYEE_2025",
-        "IMPAYEE",
-        "VALIDE",
-        "SOLDEE_AVANT_DEPART",
-        "SOLDEE_EXERCICE_ANTERIEUR_2025",
-    }
-)
 
 
 class CustomerReconciliationError(ValueError):
@@ -98,12 +74,10 @@ class ReconciliableInvoice:
     due_date: date | None
     payment_method: str
     status: str = PENDING_STATUS
-    invoice_date: date | None = None
-    is_credit_note: bool = False
 
     @property
     def pending(self) -> bool:
-        return self.status not in SETTLED_STATUSES
+        return self.status != PAID_STATUS
 
 
 @dataclass(frozen=True)
@@ -247,12 +221,6 @@ def _invoice_from_row(row: Mapping[str, Any]) -> ReconciliableInvoice | None:
         due_date=_parse_iso_date(row.get("due_date") or row.get("operation_date")),
         payment_method=str(row.get("payment_method") or ""),
         status=str(row.get("reconciliation_status") or PENDING_STATUS).upper(),
-        invoice_date=_parse_iso_date(row.get("operation_date")),
-        is_credit_note=(
-            str(row.get("document_type") or "").strip().upper()
-            in {"AVOIR", "CREDIT_NOTE"}
-            or amount < 0
-        ),
     )
 
 
@@ -319,10 +287,6 @@ def _coerce_reconciliable(value: Any) -> ReconciliableInvoice:
         due_date=getattr(value, "due_date", None),
         payment_method=str(getattr(value, "payment_method", "")),
         status=str(status).upper(),
-        invoice_date=getattr(value, "invoice_date", None),
-        is_credit_note=bool(
-            getattr(value, "is_credit_note", False) or _amount(amount) < 0
-        ),
     )
 
 
@@ -332,7 +296,6 @@ def find_exact_invoice_combination(
     *,
     tolerance: Decimal = _DEFAULT_TOLERANCE,
     preferred_date: date | None = None,
-    payment_date: date | None = None,
 ) -> tuple[ReconciliableInvoice, ...] | None:
     """Find the exact cent-level subset of ``invoices`` summing to ``target``.
 
@@ -340,26 +303,16 @@ def find_exact_invoice_combination(
     combination whose due dates are closest to ``preferred_date``. It is a
     meet-in-the-middle subset-sum, exact to the cent and bounded to 30
     candidates (the P20 batch size).
-
-    P27-sexies: when ``payment_date`` is supplied, a document dated after the
-    bank movement is never lettered (``invoice_date <= payment_date``).
     """
     target_cents = int((_amount(target) * 100).to_integral_value())
     tolerance_cents = int((_amount(tolerance) * 100).to_integral_value())
     if target_cents <= 0:
         return None
-    pending: list[ReconciliableInvoice] = []
-    for invoice in invoices:
-        coerced = _coerce_reconciliable(invoice)
-        if not coerced.pending:
-            continue
-        if (
-            payment_date is not None
-            and coerced.invoice_date is not None
-            and coerced.invoice_date > payment_date
-        ):
-            continue
-        pending.append(coerced)
+    pending = [
+        _coerce_reconciliable(invoice)
+        for invoice in invoices
+        if _coerce_reconciliable(invoice).pending
+    ]
     if not pending:
         return None
     if len(pending) > 40:
@@ -394,7 +347,7 @@ def find_exact_invoice_combination(
             if right_combo is None:
                 continue
             combo = left_combo + tuple(index + midpoint for index in right_combo)
-            if not combo or len(combo) > MAX_SUBSET_SUM_PIECES:
+            if not combo:
                 continue
             selected = tuple(pending[index] for index in sorted(combo))
             total = sum((item.amount for item in selected), Decimal("0.00"))
@@ -409,307 +362,13 @@ def find_exact_invoice_combination(
     return tuple(sorted(best, key=lambda item: (item.due_date or date.min, item.number)))
 
 
-def _maturity_allows(
-    invoice: ReconciliableInvoice, maturity_date: date | None
-) -> bool:
-    if maturity_date is None:
-        return True
-    return invoice.invoice_date is not None and lcr_invoice_matches_maturity(
-        invoice.invoice_date, maturity_date
-    )
-
-
-def find_single_invoice_or_avoir(
-    invoices: Sequence[ReconciliableInvoice | Any],
-    target: Decimal,
-    *,
-    payment_date: date | None = None,
-    maturity_date: date | None = None,
-    tolerance: Decimal = _DEFAULT_TOLERANCE,
-) -> tuple[ReconciliableInvoice, ...] | None:
-    """P27-sexies - match one invoice, or one invoice minus one credit note.
-
-    Two positive invoices are never combined. Repeated identical amounts are
-    consumed FIFO (``invoice_date ASC, invoice_id ASC``).
-    """
-    target = _amount(target)
-    pending = [_coerce_reconciliable(invoice) for invoice in invoices]
-    pending = [
-        invoice
-        for invoice in pending
-        if invoice.pending
-        and (
-            payment_date is None
-            or invoice.invoice_date is None
-            or invoice.invoice_date <= payment_date
-        )
-        and _maturity_allows(invoice, maturity_date)
-    ]
-    positives = sorted(
-        (
-            invoice
-            for invoice in pending
-            if not invoice.is_credit_note and invoice.amount > 0
-        ),
-        key=lambda item: (item.invoice_date or date.min, item.number),
-    )
-    credit_notes = sorted(
-        (invoice for invoice in pending if invoice.is_credit_note),
-        key=lambda item: (item.invoice_date or date.min, item.number),
-    )
-    for invoice in positives:
-        if abs(invoice.amount - target) <= tolerance:
-            return (invoice,)
-        for credit_note in credit_notes:
-            net = (invoice.amount - abs(credit_note.amount)).quantize(_CENT)
-            if abs(net - target) <= tolerance:
-                return (invoice, credit_note)
-    return None
-
-
-def _month_key(value: date | None) -> tuple[int, int]:
-    if value is None:
-        return (0, 0)
-    return (value.year, value.month)
-
-
-def _issue_date_key(value: date | None) -> tuple[int, int, int]:
-    if value is None:
-        return (0, 0, 0)
-    return (value.year, value.month, value.day)
-
-
-def _monthly_lcr_bundles(
-    invoices: Sequence[ReconciliableInvoice | Any],
-    *,
-    payment_date: date | None = None,
-    maturity_date: date | None = None,
-    forbidden_clients: Iterable[str] | None = None,
-) -> dict[str, list[tuple[int, tuple[ReconciliableInvoice, ...]]]]:
-    """Build one exhaustive monthly bundle per LCR client.
-
-    P27-decies business invariant: no customer invoice may be skipped before
-    the most recent invoice of that customer. Only the earliest pending month
-    of each client is therefore eligible; later months stay blocked until the
-    earlier bundle has been collected.
-
-    A monthly bundle is the goods invoice plus the recurring 144.00 EUR fixed
-    invoice of the same month, optionally reduced by one credit note of that
-    same month. Clients paid exclusively by transfer (Carrosserie Yucel) are
-    never part of an LCR remittance.
-    """
-    pending: list[ReconciliableInvoice] = []
-    for invoice in invoices:
-        coerced = _coerce_reconciliable(invoice)
-        if not coerced.pending:
-            continue
-        if (
-            payment_date is not None
-            and coerced.invoice_date is not None
-            and coerced.invoice_date > payment_date
-        ):
-            continue
-        if not _maturity_allows(coerced, maturity_date):
-            continue
-        pending.append(coerced)
-    forbidden = {
-        normalize_counterparty_name(value) or str(value)
-        for value in (forbidden_clients or ())
-        if str(value).strip()
-    }
-    grouped: dict[str, list[ReconciliableInvoice]] = {}
-    for invoice in pending:
-        key = normalize_counterparty_name(invoice.customer) or invoice.customer
-        if key in forbidden or is_transfer_only_client(invoice.customer):
-            continue
-        grouped.setdefault(key, []).append(invoice)
-    bundles: dict[str, list[tuple[int, tuple[ReconciliableInvoice, ...]]]] = {}
-    for key, items in grouped.items():
-        positive_dates: dict[tuple[int, int, int], list[ReconciliableInvoice]] = {}
-        for item in items:
-            if item.is_credit_note or item.amount <= 0:
-                continue
-            positive_dates.setdefault(
-                _issue_date_key(item.invoice_date), []
-            ).append(item)
-        if not positive_dates:
-            continue
-        earliest = min(positive_dates)
-        positives = sorted(
-            positive_dates[earliest],
-            key=lambda item: (item.invoice_date or date.min, item.number),
-        )
-        credit_notes = sorted(
-            (
-                invoice
-                for invoice in items
-                if invoice.is_credit_note
-                and _month_key(invoice.invoice_date)
-                == (earliest[0], earliest[1])
-            ),
-            key=lambda item: (item.invoice_date or date.min, item.number),
-        )
-        if not positives:
-            continue
-        base = tuple(positives)
-        base_total = sum(
-            (invoice.amount for invoice in positives), Decimal("0.00")
-        ).quantize(_CENT)
-        client_bundles: list[
-            tuple[int, tuple[ReconciliableInvoice, ...]]
-        ] = [(int((base_total * 100).to_integral_value()), base)]
-        for credit_note in credit_notes:
-            net = (base_total - abs(credit_note.amount)).quantize(_CENT)
-            if net <= 0:
-                continue
-            client_bundles.append(
-                (
-                    int((net * 100).to_integral_value()),
-                    (*base, credit_note),
-                )
-            )
-        bundles[key] = client_bundles
-    return bundles
-
-
-def find_remittance_combination(
-    invoices: Sequence[ReconciliableInvoice | Any],
-    target: Decimal,
-    *,
-    payment_date: date | None = None,
-    maturity_date: date | None = None,
-    tolerance: Decimal = _DEFAULT_TOLERANCE,
-    max_clients: int = 20,
-    max_pieces: int = MAX_REMISE_ENCAISSEMENT_PIECES,
-    forbidden_clients: Iterable[str] | None = None,
-) -> tuple[ReconciliableInvoice, ...] | None:
-    """P27-decies Rule C - exact monthly LCR bundles per client.
-
-    Each client contributes exactly one monthly bundle (goods invoice + the
-    144.00 EUR fixed invoice, optionally minus one credit note of the same
-    month). The global remittance may contain up to 15 pieces and no customer
-    invoice older than the selected bundle may be left behind.
-    """
-    target_cents = int((_amount(target) * 100).to_integral_value())
-    tolerance_cents = int((_amount(tolerance) * 100).to_integral_value())
-    if target_cents <= 0:
-        return None
-    bundles = _monthly_lcr_bundles(
-        invoices,
-        payment_date=payment_date,
-        maturity_date=maturity_date,
-        forbidden_clients=forbidden_clients,
-    )
-    keys = sorted(bundles)
-    if len(keys) > max_clients:
-        keys = keys[:max_clients]
-    from functools import lru_cache
-
-    @lru_cache(maxsize=None)
-    def solve(index: int, remaining: int, pieces: int):
-        if abs(remaining) <= tolerance_cents:
-            return ()
-        if index >= len(keys):
-            return None
-        key = keys[index]
-        ordered = sorted(
-            bundles[key],
-            key=lambda bundle: (
-                -bundle[0],
-                bundle[1][0].invoice_date or date.min,
-                bundle[1][0].number,
-            ),
-        )
-        for cents, combo in ordered:
-            if pieces + len(combo) > max_pieces:
-                continue
-            if cents > remaining + tolerance_cents:
-                continue
-            tail = solve(
-                index + 1, remaining - cents, pieces + len(combo)
-            )
-            if tail is not None:
-                return combo + tail
-        return solve(index + 1, remaining, pieces)
-
-    selected = solve(0, target_cents, 0)
-    if selected is None:
-        return None
-    return tuple(
-        sorted(
-            selected,
-            key=lambda item: (
-                item.invoice_date or date.min,
-                item.number,
-            ),
-        )
-    )
-
-
-def find_partial_remittance_combination(
-    invoices: Sequence[ReconciliableInvoice | Any],
-    target: Decimal,
-    *,
-    payment_date: date | None = None,
-    maturity_date: date | None = None,
-    tolerance: Decimal = _DEFAULT_TOLERANCE,
-    max_pieces: int = MAX_REMISE_ENCAISSEMENT_PIECES,
-    forbidden_clients: Iterable[str] | None = None,
-) -> tuple[ReconciliableInvoice, ...] | None:
-    """P27-decies - letter every complete monthly bundle that fits.
-
-    A multi-client slip is often a few cents short because one invoice (or one
-    credit note) is missing. The identified monthly bundles are still lettered;
-    the remaining amount is exposed as "Reste X EUR à justifier" instead of
-    hiding the whole remittance. Bundles are never split: a client's goods
-    invoice and its 144.00 EUR fixed invoice always travel together.
-    """
-    target_cents = int((_amount(target) * 100).to_integral_value())
-    tolerance_cents = int((_amount(tolerance) * 100).to_integral_value())
-    if target_cents <= 0:
-        return None
-    bundles = _monthly_lcr_bundles(
-        invoices,
-        payment_date=payment_date,
-        maturity_date=maturity_date,
-        forbidden_clients=forbidden_clients,
-    )
-    selected: list[ReconciliableInvoice] = []
-    remaining = target_cents
-    pieces = 0
-    for key in sorted(bundles):
-        fits = [
-            (cents, combo)
-            for cents, combo in bundles[key]
-            if cents <= remaining + tolerance_cents
-            and pieces + len(combo) <= max_pieces
-        ]
-        if not fits:
-            continue
-        cents, bundle = max(fits, key=lambda item: (item[0], -len(item[1])))
-        selected.extend(bundle)
-        remaining -= cents
-        pieces += len(bundle)
-    if not selected:
-        return None
-    return tuple(
-        sorted(
-            selected,
-            key=lambda item: (
-                item.invoice_date or date.min,
-                item.number,
-            ),
-        )
-    )
-
-
 def _method_family(value: Any) -> str:
     text = _fold(value)
-    if "lcr" in text:
+    if "LCR" in text:
         return "LCR"
-    if "vir" in text:
+    if "VIR" in text:
         return "VIREMENT"
-    if "cheq" in text or "chq" in text:
+    if "CHEQ" in text or "CHQ" in text:
         return "CHEQUE"
     return ""
 
@@ -838,14 +497,6 @@ def _bank_reference(kind: str, values: Mapping[str, Any]) -> str:
     return f"{kind} {fitid}" if fitid else kind
 
 
-_REMISE_NUMBER = re.compile(r"REMISE[^\d]{0,30}(\d{2,})", re.IGNORECASE)
-
-
-def _remise_key(reference: Any) -> str:
-    match = _REMISE_NUMBER.search(str(reference or ""))
-    return f"REMISE {match.group(1)}" if match is not None else str(reference or "")
-
-
 def _coerce_bordereaux(
     bordereaux: Iterable[LcrRemittance | str | bytes | Path],
 ) -> tuple[list[LcrRemittance], list[str]]:
@@ -882,12 +533,6 @@ def _mark_invoice(
     reconciliation_date: date | None,
 ) -> InvoiceLettering | None:
     if reconciliation_date is None:
-        return None
-    if (
-        invoice.invoice_date is not None
-        and reconciliation_date < invoice.invoice_date
-    ):
-        # P27-sexies invariant: a document is never paid before it exists.
         return None
     try:
         store.reconcile_customer_invoice(
@@ -932,11 +577,12 @@ def _reconcile_bordereau(
             for invoice in pending.values()
             if counterparty_names_match(invoice.customer, allocation.drawer)
         ]
-        combination = find_single_invoice_or_avoir(
+        if not candidates:
+            candidates = list(pending.values())
+        combination = find_exact_invoice_combination(
             candidates,
             allocation.amount,
-            payment_date=operations,
-            maturity_date=operations,
+            preferred_date=allocation.due_date or operations,
         )
         if combination is None:
             errors.append(f"UNMATCHED_ALLOCATION:{allocation.drawer}:{allocation.amount}")
@@ -986,7 +632,6 @@ def _reconcile_remittance_combination(
     rules: Mapping[str, Mapping[str, Any]] | None = None,
     window_before_days: int | None = None,
     window_after_days: int | None = None,
-    forbidden_clients: Iterable[str] | None = None,
 ) -> PaymentLettering:
     candidates = _filter_candidates(
         list(pending.values()),
@@ -996,31 +641,12 @@ def _reconcile_remittance_combination(
         rules=rules,
         window_before_days=window_before_days,
         window_after_days=window_after_days,
-        require_window=False,
     )
-    if _method_family(method) == "LCR":
-        combination = find_remittance_combination(
-            candidates,
-            values["amount"],
-            payment_date=operations,
-            maturity_date=operations,
-            forbidden_clients=forbidden_clients,
-        )
-        if combination is None:
-            combination = find_partial_remittance_combination(
-                candidates,
-                values["amount"],
-                payment_date=operations,
-                maturity_date=operations,
-                forbidden_clients=forbidden_clients,
-            )
-    else:
-        combination = find_exact_invoice_combination(
-            candidates,
-            values["amount"],
-            preferred_date=operations,
-            payment_date=operations,
-        )
+    combination = find_exact_invoice_combination(
+        candidates,
+        values["amount"],
+        preferred_date=operations,
+    )
     if combination is None:
         return PaymentLettering(
             bank_line_id=str(values.get("line_id") or ""),
@@ -1096,7 +722,6 @@ def _reconcile_transfer(
         candidates,
         values["amount"],
         preferred_date=operations,
-        payment_date=operations,
     )
     if combination is None:
         return PaymentLettering(
@@ -1178,39 +803,6 @@ def apply_bordereau_payment_rules(
     return _apply_bordereau_rules_parsed(store, tenant, parsed)
 
 
-def _mark_bank_line_reconciled(
-    store: Any,
-    tenant_id: str,
-    values: Mapping[str, Any],
-    *,
-    reference: str,
-    reconciliation_date: date | None,
-) -> None:
-    """Mark one LCR credit line as collected (never an invoice)."""
-    line_id = str(values.get("line_id") or "").strip()
-    if not line_id:
-        return
-    line = store.get_line(tenant_id, line_id)
-    if line is None:
-        return
-    updated = dict(line)
-    updated.pop("line_id", None)
-    updated.update(
-        {
-            "reconciliation_status": "PAYEE_RAPPROCHEE",
-            "reconciliation_date": (
-                reconciliation_date.isoformat()
-                if reconciliation_date is not None
-                else line.get("operation_date")
-            ),
-            "reconciliation_reference": reference,
-            "reconciliation_amount": str(values.get("amount") or "0.00"),
-            "balance_due": "0.00",
-        }
-    )
-    store.force_upsert_document_line(tenant_id, line_id, updated)
-
-
 def reconcile_customer_invoices(
     store: Any,
     tenant_id: str,
@@ -1234,10 +826,6 @@ def reconcile_customer_invoices(
     tenant = validate_tenant_id(tenant_id)
     if not isinstance(window_days, int) or isinstance(window_days, bool) or window_days < 0:
         raise CustomerReconciliationError("INVALID_WINDOW_DAYS", repr(window_days))
-    try:
-        purge_invalid_lcr_remittances(store, tenant)
-    except Exception:  # noqa: BLE001 - a purge never blocks the lettering
-        pass
     if bordereau_paths is not None:
         bordereaux = bordereau_paths
     if isinstance(bordereaux, (str, bytes, bytearray, Path, LcrRemittance)):
@@ -1291,26 +879,7 @@ def reconcile_customer_invoices(
             (values.get("operation_date") or date.max, index, values)
         )
     prepared.sort(key=lambda item: (item[0], item[1]))
-    # P27-decies - a remittance may be split by the bank into several credit
-    # lines carrying the same ``REMISE ENCAISSEMENT N ...`` number. They are
-    # one single monthly collection and must be matched against their summed
-    # amount, otherwise a client bundle (goods + 144 EUR) is torn apart.
-    remise_totals: dict[str, Decimal] = {}
-    remise_lines: dict[str, list[dict[str, Any]]] = {}
-    for _, _, values in prepared:
-        if str(values.get("payment_method") or "").upper() != (
-            "LCR_ENCAISSEMENT_LOT"
-        ):
-            continue
-        reference = _bank_reference(REMISE, values)
-        key = _remise_key(reference)
-        remise_lines.setdefault(key, []).append(values)
-        remise_totals[key] = (
-            remise_totals.get(key, Decimal("0.00")) + values["amount"]
-        ).quantize(_CENT)
     payments: list[PaymentLettering] = []
-    remise_used_clients: dict[str, set[str]] = {}
-    processed_remises: set[str] = set()
     for _, _, values in prepared:
         method = str(values.get("payment_method") or "").upper()
         operations = values.get("operation_date")
@@ -1321,33 +890,12 @@ def reconcile_customer_invoices(
             values,
         )
         if method == "LCR_ENCAISSEMENT_LOT":
-            remise_key = _remise_key(reference)
-            used_clients = remise_used_clients.setdefault(remise_key, set())
-            if remise_key in processed_remises:
-                payment = PaymentLettering(
-                    bank_line_id=str(values.get("line_id") or ""),
-                    bank_reference=reference,
-                    bank_date=operations,
-                    bank_amount=values["amount"],
-                    payment_method=str(values.get("payment_method") or ""),
-                    kind=REMISE,
-                    matched=True,
-                )
-                payments.append(payment)
-                continue
-            processed_remises.add(remise_key)
-            match_values = dict(values)
-            match_values["amount"] = remise_totals.get(
-                remise_key, values["amount"]
-            )
-            remittance = _find_bordereau(
-                parsed_bordereaux, match_values["amount"]
-            )
+            remittance = _find_bordereau(parsed_bordereaux, values["amount"])
             if remittance is not None:
                 payment, allocation_errors = _reconcile_bordereau(
                     store,
                     tenant,
-                    match_values,
+                    values,
                     remittance,
                     pending,
                     reference,
@@ -1358,7 +906,7 @@ def reconcile_customer_invoices(
                 payment = _reconcile_remittance_combination(
                     store,
                     tenant,
-                    match_values,
+                    values,
                     invoices,
                     pending,
                     reference,
@@ -1369,19 +917,7 @@ def reconcile_customer_invoices(
                     rules=rules,
                     window_before_days=window_before_days,
                     window_after_days=window_after_days,
-                    forbidden_clients=used_clients,
                 )
-            for lettering in payment.invoices:
-                used_clients.add(lettering.customer)
-            if payment.matched:
-                for group_values in remise_lines.get(remise_key, ()):
-                    _mark_bank_line_reconciled(
-                        store,
-                        tenant,
-                        group_values,
-                        reference=reference,
-                        reconciliation_date=operations,
-                    )
         elif method == "REMISE_CHEQUES":
             payment = _reconcile_remittance_combination(
                 store,
@@ -1432,15 +968,11 @@ __all__ = [
     "PaymentLettering",
     "REMISE",
     "REMISE_CHEQUES",
-    "SETTLED_STATUSES",
     "ReconciliableInvoice",
     "apply_bordereau_payment_rules",
     "VIREMENT",
     "counterparty_names_match",
     "find_exact_invoice_combination",
-    "find_partial_remittance_combination",
-    "find_remittance_combination",
-    "find_single_invoice_or_avoir",
     "letter_customer_payments",
     "load_pending_invoices",
     "reconcile_customer_invoices",

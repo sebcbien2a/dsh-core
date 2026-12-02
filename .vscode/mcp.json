@@ -1,0 +1,15 @@
+{
+  "servers": {
+    "dsh-memory-4d": {
+      "type": "stdio",
+      "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
+      "args": [
+        "A:\\dsh-core\\mcp_memory_4d.py"
+      ],
+      "env": {
+        "OBSIDIAN_VAULT_ROOT": "A:\\obsidian",
+        "QDRANT_URL": "http://localhost:6333"
+      }
+    }
+  }
+}

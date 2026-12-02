@@ -187,11 +187,11 @@ def test_synthetic_payment_is_not_duplicated_when_bank_line_exists(tmp_path):
     ).export(TENANT)
     sheet = load_workbook(path)["CARROSSERIE_YUCEL"]
     rows = list(sheet.iter_rows(min_row=2, values_only=True))
-    payments = [row for row in rows if row[2] == "PAIEMENT"]
+    payments = [row for row in rows if row[1] == "PAIEMENT"]
     assert len(payments) == 1
-    assert payments[0][10] == pytest.approx(950.76)
+    assert payments[0][5] == pytest.approx(950.76)
     assert not any(
-        row[4] == "Règlement lettré (registre)" for row in rows
+        row[3] == "Règlement lettré (registre)" for row in rows
     )
 
 
@@ -233,15 +233,8 @@ def test_yucel_opening_statement_balance_is_8234_28(tmp_path):
         include_matched_pieces=True,
     ).export(TENANT)
     sheet = load_workbook(path)["CARROSSERIE_YUCEL"]
-    labels = [sheet.cell(row=row, column=1).value for row in range(1, sheet.max_row + 1)]
-    assert any(
-        isinstance(value, str) and value.startswith("TOTAL BANQUE")
-        for value in labels
-    )
-    assert any(
-        isinstance(value, str) and value.startswith("ÉCART À JUSTIFIER")
-        for value in labels
-    )
+    total = sheet.cell(sheet.max_row, 7).value
+    assert total == pytest.approx(8234.28)
 
 
 def test_purge_removes_false_remittance_lettering(tmp_path):
@@ -309,15 +302,14 @@ def test_payment_lines_have_pdf_links_and_readable_lettering(tmp_path):
     sheet = load_workbook(path)["CARROSSERIE_YUCEL"]
     assert tuple(cell.value for cell in sheet[1]) == CLIENT_LEDGER_COLUMNS_P25
     rows = list(sheet.iter_rows(min_row=2))
-    invoice_row = next(row for row in rows if row[2].value == "FACTURE")
-    payment_row = next(row for row in rows if row[2].value == "PAIEMENT")
-    assert invoice_row[13].value == "Payée le 03/07/2026 par VIR"
-    assert payment_row[13].value == "Règle Facture : FA16423"
-    assert payment_row[14].hyperlink is not None
-    assert (
+    invoice_row = next(row for row in rows if row[1].value == "FACTURE")
+    payment_row = next(row for row in rows if row[1].value == "PAIEMENT")
+    assert invoice_row[8].value == "Payée le 03/07/2026 par VIR"
+    assert payment_row[8].value == "Règle Facture : FA16423"
+    assert payment_row[9].value == (
         "PIECES_JOINTES/VENTES/FA16423_2026-01-31_CARROSSERIE_YUCELL.pdf"
-        in str(payment_row[14].hyperlink.target)
     )
+    assert payment_row[9].hyperlink is not None
 
 
 # -- 4. alias table merge ---------------------------------------------------
@@ -339,9 +331,9 @@ def test_alias_table_merges_sqlite_memory_and_duplicate_sheet(tmp_path):
     sheet.cell(row, 1, "CARROSSERIE_YUCELL_OLD")
     sheet.cell(row, 2, "ANCIENNE CARROSSERIE")
     sheet.cell(row, 3, "CARROSSERIE_YUCEL")
-    sheet.cell(row, 6, "CLIENT")
-    sheet.cell(row, 7, "VENTES_CLIENTS")
-    sheet.cell(row, 10, "AUTORISE")
+    sheet.cell(row, 4, "CLIENT")
+    sheet.cell(row, 5, "VENTES_CLIENTS")
+    sheet.cell(row, 8, "AUTORISE")
     workbook.save(path)
     workbook.close()
     add_invoice(
@@ -374,9 +366,7 @@ def test_cockpit_embeds_pending_questions_without_click(tmp_path):
     pending_dir.mkdir(parents=True, exist_ok=True)
     from services.acompleter_workbook_service import AcompleterWorkbook
 
-    workbook = AcompleterWorkbook(
-        tree / "02_A_COMPLETER" / "_TECHNIQUE"
-    )
+    workbook = AcompleterWorkbook(tree)
     workbook.ensure_workbook()
     workbook.upsert(
         "a" * 64,

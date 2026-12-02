@@ -35,21 +35,8 @@ from services.accounting_spreadsheet_export_service import (  # noqa: E402
     MasterTableExporter,
     PersonalExpenseNoteExporter,
     SupplierLedgerExporter,
-    category_summary_is_mandatory,
 )
 from services.apd_four_stage_pipeline import ApdFourStagePipeline  # noqa: E402
-from services.apd_p27quinquies_repair_service import (  # noqa: E402
-    repair_p27quinquies,
-)
-from services.apd_p27nonies_repair_service import (  # noqa: E402
-    repair_p27nonies,
-)
-from services.apd_p27sexies_repair_service import (  # noqa: E402
-    repair_p27sexies,
-)
-from services.boxtal_paintcar_repair_service import (  # noqa: E402
-    repair_boxtal_and_paintcar,
-)
 from services.balance_simulation_service import (  # noqa: E402
     BALANCE_FILENAME,
     BalanceSimulationService,
@@ -63,26 +50,16 @@ from services.document_flow_watcher import (  # noqa: E402
     DEFAULT_TENANT,
     DocumentFlowWatcher,
 )
-from services.folder_tree_service import (  # noqa: E402
-    ensure_tree,
-    migrate_validated_to_ged,
-)
+from services.folder_tree_service import ensure_tree  # noqa: E402
 from services.inbox_ingestion_service import (  # noqa: E402
     UNIFIED_TENANT_IDS,
     InboxIngestionService,
     sync_workbooks_to_onedrive,
 )
 from services.obsidian_vault_service import VaultWriter  # noqa: E402
-from services.onedrive_accounting_bridge_service import (  # noqa: E402
-    OneDriveAccountingBridge,
-    pull_from_onedrive,
-)
 from services.sqlite_accounting_store import (  # noqa: E402
     DEFAULT_DB_PATH,
     SqliteAccountingStore,
-)
-from services.tier_reference_service import (  # noqa: E402
-    purge_duplicate_tier_workbooks,
 )
 from services.vat_simulation_service import (  # noqa: E402
     CA12_SIMULATION_FILENAME,
@@ -131,10 +108,6 @@ class CockpitRefreshReport:
     vat_deductible: Decimal | None = None
     vat_net: Decimal | None = None
     vat_net_b: Decimal | None = None
-    onedrive_shared_dir: Path | None = None
-    onedrive_pulled: tuple[Path, ...] = ()
-    onedrive_pushed_director: tuple[Path, ...] = ()
-    onedrive_pushed_expert: tuple[Path, ...] = ()
 
 
 def _unique_destination(directory: Path, name: str) -> Path:
@@ -258,10 +231,7 @@ def refresh_workbooks(
     )
     exported.extend(notes.paths.values())
     for category in DocumentCategory:
-        if (
-            not store.list_category_lines(tenant_id, category)
-            and not category_summary_is_mandatory(category)
-        ):
+        if not store.list_category_lines(tenant_id, category):
             continue
         path = CategorySummaryExporter(
             store, export_dir=export_dir, include_payment_date=True
@@ -284,14 +254,7 @@ def refresh_cockpit(
     ingest: bool = True,
 ) -> CockpitRefreshReport:
     tenant = tenant_id
-    # P27-septies - absolute Data priority: merge the director's OneDrive
-    # edits before ensure_tree, any repair or any workbook write on A:\.
-    pull_from_onedrive(tenant, root=root)
     tree = ensure_tree(tenant, root)
-    try:
-        purge_duplicate_tier_workbooks(tree.root)
-    except Exception:  # noqa: BLE001 - cleanup never blocks the cockpit
-        pass
     inbox = tree.state_dir(FolderState.INBOX).resolve()
     base_export = (
         Path(export_dir)
@@ -299,46 +262,6 @@ def refresh_cockpit(
         else tree.state_dir(FolderState.EXPORT_COMPTA)
     )
     store = SqliteAccountingStore(db_path or DEFAULT_DB_PATH)
-    try:
-        migrate_validated_to_ged(tenant, root, store=store)
-    except Exception:  # noqa: BLE001 - migration never blocks the cockpit
-        pass
-    try:
-        repair_boxtal_and_paintcar(
-            store,
-            tenant,
-            tree.root / tenant,
-            base_export / tenant,
-        )
-    except Exception:  # noqa: BLE001 - repair never blocks the cockpit
-        pass
-    try:
-        repair_p27quinquies(
-            store,
-            tenant,
-            tree.root / tenant,
-            base_export / tenant,
-        )
-    except Exception:  # noqa: BLE001 - repair never blocks the cockpit
-        pass
-    try:
-        repair_p27sexies(
-            store,
-            tenant,
-            tenant_dir=tree.root / tenant,
-            export_dir=base_export / tenant,
-        )
-    except Exception:  # noqa: BLE001 - repair never blocks the cockpit
-        pass
-    try:
-        repair_p27nonies(
-            store,
-            tenant,
-            tenant_dir=tree.root / tenant,
-            export_dir=base_export / tenant,
-        )
-    except Exception:  # noqa: BLE001 - repair never blocks the cockpit
-        pass
     for unified_tenant in UNIFIED_TENANT_IDS:
         try:
             ensure_tree(unified_tenant, root)
@@ -355,12 +278,6 @@ def refresh_cockpit(
         report = InboxIngestionService(tenant, store, root).process_inbox()
         ingested = report.scanned
 
-    onedrive = OneDriveAccountingBridge(
-        tenant,
-        root=root,
-        export_dir=base_export / tenant,
-    )
-    onedrive_pulled = onedrive.pull_director_files()
     pipeline = ApdFourStagePipeline(
         tenant,
         store=store,
@@ -369,14 +286,6 @@ def refresh_cockpit(
         year=year,
     )
     stage_reports = pipeline.run_all()
-    # P27-decies - rebuild the readable workbook one last time after the final
-    # OneDrive pull of stage 4, then publish this authoritative copy.
-    try:
-        pipeline._write_readable_views()
-    except Exception:  # noqa: BLE001 - the readable view is best effort
-        pass
-    onedrive_pushed_director = onedrive.push_director_files()
-    onedrive_pushed_expert = onedrive.push_expert_workbooks()
     workbooks = tuple(
         dict.fromkeys(
             path for stage_report in stage_reports for path in stage_report.workbooks
@@ -463,10 +372,6 @@ def refresh_cockpit(
         vat_deductible=vat_deductible,
         vat_net=vat_net,
         vat_net_b=vat_net_b,
-        onedrive_shared_dir=onedrive.shared_dir,
-        onedrive_pulled=onedrive_pulled,
-        onedrive_pushed_director=onedrive_pushed_director,
-        onedrive_pushed_expert=onedrive_pushed_expert,
     )
 
 
@@ -546,17 +451,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         for name in report.pending_pieces:
             print(f"  - {name}")
-    if report.onedrive_shared_dir is not None:
-        print(f"OneDrive partagé : {report.onedrive_shared_dir}")
-        print(f"  - importés depuis OneDrive : {len(report.onedrive_pulled)}")
-        print(
-            f"  - publiés pilotage : {len(report.onedrive_pushed_director)}"
-        )
-        print(
-            f"  - publiés expert-comptable : {len(report.onedrive_pushed_expert)}"
-        )
-    else:
-        print("OneDrive non détecté : pont partagé ignoré.")
     return 0
 
 
