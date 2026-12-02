@@ -30,11 +30,13 @@ from typing import Any, Callable, Iterable
 from schemas.folder_state_schema import (
     DEFERRED_MONTHS,
     DIRIGEANT_COUNTERPART_ACCOUNT,
+    SUPPORTED_COMPANY_IDS,
     DocumentCategory,
     DocumentStatus,
     ExpenseSubCategory,
     FolderState,
     PaymentSource,
+    normalize_company_id,
 )
 from services.acompleter_readable_service import (
     READABLE_FILENAME,
@@ -106,7 +108,7 @@ PAID_STATUSES = frozenset({"PAYEE_RAPPROCHEE", "PAYE", "SOLDEE"})
 PCG_PURCHASES_GOODS = "607000"
 PCG_SERVICES = "622600"
 PCG_SENSITIVE_EXPENSES = "623800"
-UNIFIED_TENANT_PREPARATION = ("HOLDING_APD", "SCI_APD")
+UNIFIED_TENANT_PREPARATION = SUPPORTED_COMPANY_IDS
 _CHUNK = 1 << 16
 _COHERENCE_FILENAME = "RAPPORT_COHERENCE_PIECES.xlsx"
 
@@ -245,6 +247,7 @@ class ApdFourStagePipeline:
         self,
         tenant_id: str = DEFAULT_TENANT,
         *,
+        company_id: str | None = None,
         store: SqliteAccountingStore | None = None,
         root: str | os.PathLike[str] | None = None,
         export_dir: str | os.PathLike[str] | None = None,
@@ -253,6 +256,8 @@ class ApdFourStagePipeline:
         enable_tier_workflow: bool | None = None,
     ) -> None:
         self._tenant_id = validate_tenant_id(tenant_id)
+        self._company_id = normalize_company_id(company_id or self._tenant_id)
+        self._root = root
         self._enable_tier_workflow = (
             root is None if enable_tier_workflow is None else enable_tier_workflow
         )
@@ -287,6 +292,10 @@ class ApdFourStagePipeline:
     @property
     def tenant_id(self) -> str:
         return self._tenant_id
+
+    @property
+    def company_id(self) -> str:
+        return self._company_id
 
     @property
     def store(self) -> SqliteAccountingStore:
@@ -1008,7 +1017,39 @@ class ApdFourStagePipeline:
         except Exception:  # noqa: BLE001 - mirror is best effort
             return
 
+    def _onedrive_bridge(self, onedrive_dir: str | os.PathLike[str] | None = None):
+        from services.onedrive_accounting_bridge_service import (
+            OneDriveAccountingBridge,
+        )
+
+        return OneDriveAccountingBridge(
+            self._tenant_id,
+            company_id=self._company_id,
+            root=self._root,
+            onedrive_dir=onedrive_dir,
+            export_dir=self._export_dir,
+        )
+
+    def pull_from_onedrive(
+        self, onedrive_dir: str | os.PathLike[str] | None = None
+    ) -> tuple[Path, ...]:
+        """Merge the director's OneDrive edits before any local write."""
+        try:
+            from services.onedrive_accounting_bridge_service import (
+                pull_from_onedrive,
+            )
+
+            return pull_from_onedrive(
+                self._tenant_id,
+                company_id=self._company_id,
+                root=self._root,
+                onedrive_dir=onedrive_dir,
+            )
+        except Exception:  # noqa: BLE001 - OneDrive never blocks a stage
+            return ()
+
     def run_stage(self, stage: int) -> StageReport:
+        self.pull_from_onedrive()
         if stage not in STAGE_NAMES:
             raise ApdPipelineError("INVALID_STAGE", repr(stage))
         dispatch = {
@@ -1029,6 +1070,7 @@ class ApdFourStagePipeline:
         stages: Iterable[int] = (1, 2, 3, 4),
         pause: Callable[[int], None] | None = None,
     ) -> tuple[StageReport, ...]:
+        self.pull_from_onedrive()
         reports: list[StageReport] = []
         selected = tuple(stages)
         for index, stage in enumerate(selected):

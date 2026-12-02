@@ -39,6 +39,32 @@ ROOT_TIER_REFERENCE_PATH = (
 )
 ROLES = ("CLIENT", "FOURNISSEUR", "PRESTATAIRE", "INTERNE_EXCLUS")
 STATUSES = ("AUTORISE", "A_AUTORISER")
+
+
+def purge_duplicate_tier_workbooks(
+    root: str | os.PathLike[str] | None = None,
+) -> tuple[Path, ...]:
+    """Delete every duplicate tier workbook, keeping the single root file."""
+    base = (
+        Path(root)
+        if root is not None
+        else Path("workspace") / "document_flow" / "APD"
+    )
+    canonical = (base / TIER_REFERENCE_FILENAME).resolve()
+    removed: list[Path] = []
+    if not base.is_dir():
+        return ()
+    for path in base.rglob(f"{TIER_REFERENCE_FILENAME[:-5]}*.xlsx"):
+        if not path.is_file():
+            continue
+        if path.resolve() == canonical:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        removed.append(path)
+    return tuple(removed)
 COLUMNS: tuple[str, ...] = (
     "Nom Officiel Canonique",
     "ALIAS à regrouper (séparés par ;)",
@@ -827,4 +853,5 @@ __all__ = [
     "TierRecord",
     "TierReferenceError",
     "TierReferenceService",
+    "purge_duplicate_tier_workbooks",
 ]

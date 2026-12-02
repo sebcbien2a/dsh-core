@@ -21,9 +21,13 @@ from pathlib import Path
 from typing import Mapping
 
 from schemas.folder_state_schema import (
+    COMPANY_REGISTRY,
+    SUPPORTED_COMPANY_IDS,
     DocumentCategory,
     ExpenseSubCategory,
     FolderState,
+    normalize_company_id,
+    resolve_company_entity,
 )
 
 FLOW_ROOT_ENV = "DSH_DOCUMENT_FLOW_ROOT"
@@ -344,3 +348,16 @@ def ensure_tree(
     _mkdir(state_dirs[FolderState.ARCHIVE_ERREUR] / REJET_MANUEL_DIR)
 
     return FolderTree(root=base, tenant_id=tenant, state_dirs=state_dirs)
+
+
+def ensure_all_company_trees(
+    root: str | os.PathLike[str] | None = None,
+    company_ids: tuple[str, ...] = SUPPORTED_COMPANY_IDS,
+) -> dict[str, FolderTree]:
+    """Create (idempotently) the document flow tree for each configured company."""
+    return {
+        normalize_company_id(company_id): ensure_tree(
+            normalize_company_id(company_id), root
+        )
+        for company_id in company_ids
+    }

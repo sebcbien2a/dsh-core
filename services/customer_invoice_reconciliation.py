@@ -40,6 +40,11 @@ from services.ofx_bank_statement_parser import (
     parse_ofx_statement,
 )
 from schemas.payment_method_schema import normalize_counterparty_name
+from services.bank_reconciliation_service import (
+    MAX_REMISE_ENCAISSEMENT_PIECES,
+    is_transfer_only_client,
+    lcr_invoice_matches_maturity,
+)
 from services.sqlite_accounting_store import validate_tenant_id
 
 _CENT = Decimal("0.01")
@@ -74,6 +79,8 @@ class ReconciliableInvoice:
     due_date: date | None
     payment_method: str
     status: str = PENDING_STATUS
+    invoice_date: date | None = None
+    is_credit_note: bool = False
 
     @property
     def pending(self) -> bool:
@@ -360,6 +367,222 @@ def find_exact_invoice_combination(
     if best is None:
         return None
     return tuple(sorted(best, key=lambda item: (item.due_date or date.min, item.number)))
+
+
+def _maturity_allows(
+    invoice: ReconciliableInvoice, maturity_date: date | None
+) -> bool:
+    if maturity_date is None:
+        return True
+    return invoice.invoice_date is not None and lcr_invoice_matches_maturity(
+        invoice.invoice_date, maturity_date
+    )
+
+
+def find_single_invoice_or_avoir(
+    invoices: Sequence[ReconciliableInvoice | Any],
+    target: Decimal,
+    *,
+    payment_date: date | None = None,
+    maturity_date: date | None = None,
+    tolerance: Decimal = _DEFAULT_TOLERANCE,
+) -> tuple[ReconciliableInvoice, ...] | None:
+    """P27-sexies - match one invoice, or one invoice minus one credit note."""
+    target = _amount(target)
+    pending = [_coerce_reconciliable(invoice) for invoice in invoices]
+    pending = [
+        invoice
+        for invoice in pending
+        if invoice.pending
+        and (
+            payment_date is None
+            or invoice.invoice_date is None
+            or invoice.invoice_date <= payment_date
+        )
+        and _maturity_allows(invoice, maturity_date)
+    ]
+    positives = sorted(
+        (
+            invoice
+            for invoice in pending
+            if not invoice.is_credit_note and invoice.amount > 0
+        ),
+        key=lambda item: (item.invoice_date or date.min, item.number),
+    )
+    credit_notes = sorted(
+        (invoice for invoice in pending if invoice.is_credit_note),
+        key=lambda item: (item.invoice_date or date.min, item.number),
+    )
+    for invoice in positives:
+        if abs(invoice.amount - target) <= tolerance:
+            return (invoice,)
+        for credit_note in credit_notes:
+            net = (invoice.amount - abs(credit_note.amount)).quantize(_CENT)
+            if abs(net - target) <= tolerance:
+                return (invoice, credit_note)
+    return None
+
+
+def _month_key(value: date | None) -> tuple[int, int]:
+    if value is None:
+        return (0, 0)
+    return (value.year, value.month)
+
+
+def _issue_date_key(value: date | None) -> tuple[int, int, int]:
+    if value is None:
+        return (0, 0, 0)
+    return (value.year, value.month, value.day)
+
+
+def _monthly_lcr_bundles(
+    invoices: Sequence[ReconciliableInvoice | Any],
+    *,
+    payment_date: date | None = None,
+    maturity_date: date | None = None,
+    forbidden_clients: Iterable[str] | None = None,
+) -> dict[str, list[tuple[int, tuple[ReconciliableInvoice, ...]]]]:
+    """Build one exhaustive monthly bundle per LCR client (P27-septies/decies)."""
+    pending: list[ReconciliableInvoice] = []
+    for invoice in invoices:
+        coerced = _coerce_reconciliable(invoice)
+        if not coerced.pending:
+            continue
+        if (
+            payment_date is not None
+            and coerced.invoice_date is not None
+            and coerced.invoice_date > payment_date
+        ):
+            continue
+        if not _maturity_allows(coerced, maturity_date):
+            continue
+        pending.append(coerced)
+    forbidden = {
+        normalize_counterparty_name(value) or str(value)
+        for value in (forbidden_clients or ())
+        if str(value).strip()
+    }
+    grouped: dict[str, list[ReconciliableInvoice]] = {}
+    for invoice in pending:
+        key = normalize_counterparty_name(invoice.customer) or invoice.customer
+        if key in forbidden or is_transfer_only_client(invoice.customer):
+            continue
+        grouped.setdefault(key, []).append(invoice)
+    bundles: dict[str, list[tuple[int, tuple[ReconciliableInvoice, ...]]]] = {}
+    for key, items in grouped.items():
+        positive_dates: dict[tuple[int, int, int], list[ReconciliableInvoice]] = {}
+        for item in items:
+            if item.is_credit_note or item.amount <= 0:
+                continue
+            positive_dates.setdefault(
+                _issue_date_key(item.invoice_date), []
+            ).append(item)
+        if not positive_dates:
+            continue
+        earliest = min(positive_dates)
+        positives = sorted(
+            positive_dates[earliest],
+            key=lambda item: (item.invoice_date or date.min, item.number),
+        )
+        credit_notes = sorted(
+            (
+                invoice
+                for invoice in items
+                if invoice.is_credit_note
+                and _month_key(invoice.invoice_date)
+                == (earliest[0], earliest[1])
+            ),
+            key=lambda item: (item.invoice_date or date.min, item.number),
+        )
+        if not positives:
+            continue
+        base = tuple(positives)
+        base_total = sum(
+            (invoice.amount for invoice in positives), Decimal("0.00")
+        ).quantize(_CENT)
+        client_bundles: list[
+            tuple[int, tuple[ReconciliableInvoice, ...]]
+        ] = [(int((base_total * 100).to_integral_value()), base)]
+        for credit_note in credit_notes:
+            net = (base_total - abs(credit_note.amount)).quantize(_CENT)
+            if net <= 0:
+                continue
+            client_bundles.append(
+                (
+                    int((net * 100).to_integral_value()),
+                    (*base, credit_note),
+                )
+            )
+        bundles[key] = client_bundles
+    return bundles
+
+
+def find_remittance_combination(
+    invoices: Sequence[ReconciliableInvoice | Any],
+    target: Decimal,
+    *,
+    payment_date: date | None = None,
+    maturity_date: date | None = None,
+    tolerance: Decimal = _DEFAULT_TOLERANCE,
+    max_clients: int = 20,
+    max_pieces: int = MAX_REMISE_ENCAISSEMENT_PIECES,
+    forbidden_clients: Iterable[str] | None = None,
+) -> tuple[ReconciliableInvoice, ...] | None:
+    """P27-septies/decies - exact monthly LCR bundles per client."""
+    target_cents = int((_amount(target) * 100).to_integral_value())
+    tolerance_cents = int((_amount(tolerance) * 100).to_integral_value())
+    if target_cents <= 0:
+        return None
+    bundles = _monthly_lcr_bundles(
+        invoices,
+        payment_date=payment_date,
+        maturity_date=maturity_date,
+        forbidden_clients=forbidden_clients,
+    )
+    keys = sorted(bundles)
+    if len(keys) > max_clients:
+        keys = keys[:max_clients]
+    from functools import lru_cache
+
+    @lru_cache(maxsize=None)
+    def solve(index: int, remaining: int, pieces: int):
+        if abs(remaining) <= tolerance_cents:
+            return ()
+        if index >= len(keys):
+            return None
+        key = keys[index]
+        ordered = sorted(
+            bundles[key],
+            key=lambda bundle: (
+                -bundle[0],
+                bundle[1][0].invoice_date or date.min,
+                bundle[1][0].number,
+            ),
+        )
+        for cents, combo in ordered:
+            if pieces + len(combo) > max_pieces:
+                continue
+            if cents > remaining + tolerance_cents:
+                continue
+            tail = solve(
+                index + 1, remaining - cents, pieces + len(combo)
+            )
+            if tail is not None:
+                return combo + tail
+        return solve(index + 1, remaining, pieces)
+
+    selected = solve(0, target_cents, 0)
+    if selected is None:
+        return None
+    return tuple(
+        sorted(
+            selected,
+            key=lambda item: (
+                item.invoice_date or date.min,
+                item.number,
+            ),
+        )
+    )
 
 
 def _method_family(value: Any) -> str:
@@ -973,6 +1196,8 @@ __all__ = [
     "VIREMENT",
     "counterparty_names_match",
     "find_exact_invoice_combination",
+    "find_remittance_combination",
+    "find_single_invoice_or_avoir",
     "letter_customer_payments",
     "load_pending_invoices",
     "reconcile_customer_invoices",

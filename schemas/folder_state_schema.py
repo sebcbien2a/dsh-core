@@ -245,6 +245,115 @@ APD_PROFILE = CompanyProfile(
 )
 
 
+class CompanyEntity(BaseModel):
+    """Canonical multi-company descriptor (HOLDING_APD / SAS_APD / SCI_APD / SAS_RPD)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    company_id: str
+    tenant_id: str
+    name: str
+    vat_subject: bool = True
+    active: bool = True
+    siren: str | None = None
+    vat_number: str | None = None
+    invoice_email: str | None = None
+    onedrive_folder: str
+    aliases: tuple[str, ...] = ()
+
+    @field_validator("company_id", "tenant_id", "onedrive_folder")
+    @classmethod
+    def valid_identifier(cls, value: str) -> str:
+        text = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", text):
+            raise ValueError("company/tenant identifier must match the shared tenant grammar")
+        return text
+
+
+SUPPORTED_COMPANY_IDS: tuple[str, ...] = (
+    "HOLDING_APD",
+    "SAS_APD",
+    "SCI_APD",
+    "SAS_RPD",
+)
+
+COMPANY_REGISTRY: Mapping[str, CompanyEntity] = {
+    "HOLDING_APD": CompanyEntity(
+        company_id="HOLDING_APD",
+        tenant_id="HOLDING_APD",
+        name="HOLDING APD",
+        vat_subject=True,
+        active=True,
+        onedrive_folder="HOLDING_APD",
+        aliases=("COMP_004", "COMP_004_HOLDING"),
+    ),
+    "SAS_APD": CompanyEntity(
+        company_id="SAS_APD",
+        tenant_id="SAS_APD",
+        name="SAS ASSISTANCE PEINTURES DIFFUSION",
+        vat_subject=True,
+        active=True,
+        siren="810908392",
+        vat_number="FR11810908392",
+        invoice_email="facturesapd@gmail.com",
+        onedrive_folder="SAS_APD",
+        aliases=("APD", "COMP_001", "COMP_001_APD"),
+    ),
+    "SCI_APD": CompanyEntity(
+        company_id="SCI_APD",
+        tenant_id="SCI_APD",
+        name="SCI APD",
+        vat_subject=False,
+        active=True,
+        onedrive_folder="SCI_APD",
+        aliases=("COMP_003", "COMP_003_SCI_APD"),
+    ),
+    "SAS_RPD": CompanyEntity(
+        company_id="SAS_RPD",
+        tenant_id="SAS_RPD",
+        name="SAS PEINTURES ET RESINES DIFFUSION",
+        vat_subject=True,
+        active=False,
+        onedrive_folder="SAS_RPD",
+        aliases=("RPD", "PRD", "SAS_PRD", "COMP_002", "COMP_002_PRD"),
+    ),
+}
+
+COMPANY_ID_ALIASES: Mapping[str, str] = {
+    alias.upper(): entity.company_id
+    for entity in COMPANY_REGISTRY.values()
+    for alias in (entity.company_id, entity.tenant_id, *entity.aliases)
+}
+
+
+def resolve_company_entity(identifier: object) -> CompanyEntity | None:
+    """Resolve any canonical company id or legacy alias (e.g. ``APD`` -> ``SAS_APD``)."""
+    if not isinstance(identifier, str):
+        return None
+    key = identifier.strip().upper()
+    if not key:
+        return None
+    canonical = COMPANY_ID_ALIASES.get(key)
+    return COMPANY_REGISTRY.get(canonical) if canonical is not None else None
+
+
+def normalize_company_id(identifier: object, *, allow_custom: bool = True) -> str:
+    """Return the canonical ``company_id`` (or validated custom tenant when allowed)."""
+    if not isinstance(identifier, str):
+        raise ValueError(f"Invalid company/tenant identifier: {identifier!r}")
+    cleaned = identifier.strip()
+    if not cleaned or not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", cleaned):
+        raise ValueError(f"Invalid company/tenant identifier: {identifier!r}")
+    entity = resolve_company_entity(cleaned)
+    if entity is not None:
+        return entity.company_id
+    if allow_custom:
+        return cleaned
+    raise ValueError(
+        f"Unknown company_id {identifier!r}; expected one of {SUPPORTED_COMPANY_IDS}"
+    )
+
+
 class DocumentStatus(str, Enum):
     """Values of the ``Statut`` column in ``_A_COMPLETER.xlsx``."""
 
