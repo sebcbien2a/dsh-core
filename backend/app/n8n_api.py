@@ -1,47 +1,57 @@
-"""
-Phase 4 / 8 : API FastAPI Webhook (Le Pont n8n -> LangGraph)
-Reçoit les requêtes HTTP de n8n et déclenche le graphe déterministe.
+"""API FastAPI Webhook socle DSH-Core (Pont n8n).
+
+Le graphe comptable ``invoice_graph`` a été extrait vers le dépôt autonome
+``A:\\apd-compta\\``. Ce module expose l'application FastAPI socle (``app``)
+sans dépendance résiduelle vers ``app.graphs.invoice_graph``.
 """
 
-from fastapi import FastAPI, APIRouter, HTTPException
+from __future__ import annotations
+
+import logging
+from typing import Any, Callable
+
+from fastapi import APIRouter, FastAPI, HTTPException
 from pydantic import BaseModel
 import uvicorn
-import sys
-import logging
 
-# Ajout du chemin pour importer le graphe sanctuarisé
-sys.path.append(r"A:\dsh-core\backend")
-from app.graphs.invoice_graph import build_invoice_graph
-
-# Configuration Logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("DSH-Core.API")
 
-# Initialisation de l'application FastAPI
 app = FastAPI(title="DSH-Core API Webhook pour n8n")
 router = APIRouter(prefix="/api/v1")
 
-# Instanciation de la machine d'états LangGraph (Une seule fois au démarrage)
-logger.info("Démarrage de l'usine LangGraph...")
-invoice_pipeline = build_invoice_graph()
+# Pipeline injectable optionnel (le graphe comptable vit désormais dans A:\apd-compta\)
+invoice_pipeline: Any | None = None
 
-# --- MODÈLES DE DONNÉES (ENTRÉE N8N) ---
+
+def set_invoice_pipeline(pipeline: Any | None) -> None:
+    """Injecte un pipeline externe (ex. tests ou connecteur apd-compta)."""
+    global invoice_pipeline
+    invoice_pipeline = pipeline
+
+
 class InvoicePayload(BaseModel):
     filename: str
     file_path: str
     source: str = "n8n"
 
-# --- ROUTES ---
+
+@router.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok", "service": "dsh-core-n8n-api"}
+
+
 @router.post("/process-invoice")
-async def process_invoice_webhook(payload: InvoicePayload):
-    """
-    Point d'entrée unique. n8n envoie un JSON avec le chemin du fichier.
-    FastAPI injecte ce fichier dans le StateGraph.
-    """
-    logger.info(f"Webhook reçu de n8n pour le fichier : {payload.filename}")
-    
+async def process_invoice_webhook(payload: InvoicePayload) -> dict[str, Any]:
+    """Délègue au pipeline injecté, ou retourne 501 si non configuré."""
+    logger.info("Webhook reçu de n8n pour le fichier : %s", payload.filename)
+    if invoice_pipeline is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Le pipeline comptable (invoice_graph) a été extrait vers A:\\apd-compta\\.",
+        )
+
     try:
-        # 1. Construction de l'état initial strict attendu par InvoiceState
         initial_state = {
             "filename": payload.filename,
             "file_path": payload.file_path,
@@ -54,30 +64,22 @@ async def process_invoice_webhook(payload: InvoicePayload):
             "skill_file_path": "",
             "qdrant_payload": None,
             "error_message": "",
-            "messages": [("user", f"Démarre le traitement pour {payload.filename}")]
+            "messages": [("user", f"Démarre le traitement pour {payload.filename}")],
         }
-        
-        # 2. Configuration de la session (Thread ID unique basé sur le nom du fichier)
         config = {"configurable": {"thread_id": f"thread_{payload.filename}"}}
-        
-        # 3. Déclenchement de la cascade LangGraph
-        logger.info("Injection dans le pipeline LangGraph...")
         final_state = invoice_pipeline.invoke(initial_state, config)
-        
-        # 4. Réponse synchrone retournée à n8n
         return {
             "status": "success",
             "file_type": final_state.get("file_type"),
             "is_complex": final_state.get("is_complex"),
-            "skill_created": final_state.get("skill_file_path") != "",
-            "data": final_state.get("extracted_data")
+            "skill_created": final_state.get("skill_file_path", "") != "",
+            "data": final_state.get("extracted_data"),
         }
-        
-    except Exception as e:
-        logger.error(f"Erreur critique dans le pipeline : {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        logger.error("Erreur critique dans le pipeline : %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-# Enregistrement des routes
+
 app.include_router(router)
 
 if __name__ == "__main__":
