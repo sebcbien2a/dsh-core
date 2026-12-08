@@ -100,6 +100,60 @@ model_list:
       matrix_label: "Nemotron 3.5 Lightning 30B [Essai] + BGE-M3/Reranker GPU 0"
       cloud_fallback: role-rag-cloud
 
+  # --- Slots auxiliaires Hermes sur EPYC (ZÉRO SWAP VRAM pendant DeepSeek) ---
+  # Pendant les sessions DeepSeek-1017-Maya (44 Go), role-aux-nano & role-aux-mid
+  # passent par le Cloud Qwen4-35B-A3B (0 Mo VRAM). Hors DeepSeek : tuile locale.
+  - model_name: role-aux-nano
+    litellm_params:
+      model: os.environ/LITELLM_AUX_NANO_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 4096
+    model_info:
+      tier: aux_nano
+      thinking: false
+      zero_swap: true
+      vram_idle_mb: 0
+      matrix_label: "Cloud Qwen4-35B-A3B pendant sessions DeepSeek (zéro swap VRAM)"
+      off_deepseek_local_alias: role-aux-local
+
+  - model_name: role-aux-mid
+    litellm_params:
+      model: os.environ/LITELLM_AUX_MID_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 16384
+    model_info:
+      tier: aux_mid
+      thinking: false
+      zero_swap: true
+      vram_idle_mb: 0
+      matrix_label: "Cloud éco Qwen4-35B-A3B pendant DeepSeek (local hors DeepSeek / séquentiel Local Pur)"
+      off_deepseek_local_alias: role-aux-local
+      local_pur_sequential_alias: role-planner
+
+  - model_name: role-aux-local
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_AUX_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+      max_tokens: 16384
+    model_info:
+      tier: local_tile
+      thinking: false
+      forbidden_alongside_resident: "deepseek-1017-maya"
+      matrix_label: "Qwen4-35B-A3B local (UNIQUEMENT hors session DeepSeek-1017-Maya)"
+
+  # role-review réutilise DeepSeek-1017-Maya résident (zéro swap)
+  - model_name: role-review
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_PLANNER_LOCAL_MODEL
+      api_base: os.environ/EPYC_LOCAL_API_BASE
+    model_info:
+      tier: local_sovereign
+      zero_swap: true
+      matrix_label: "DeepSeek-1017-Maya résident (/review zéro swap)"
+      cloud_fallback: role-planner-cloud
+
 litellm_settings:
   fallbacks:
     - role-planner:
@@ -118,3 +172,12 @@ litellm_settings:
     - role-rag:
         - role-rag-cloud
         - role-planner-cloud
+    - role-aux-nano:
+        - role-aux-nano-cloud
+        - role-fast-cloud
+    - role-aux-mid:
+        - role-aux-mid-cloud
+        - role-planner-cloud
+    - role-review:
+        - role-planner-cloud
+        - role-architect

@@ -1,0 +1,589 @@
+# =============================================================================
+# DSH-Core — Registre déclaratif extensible "DSH Tuile Switcher"
+# Aligné sur la Matrice DRH IA du 06/12/2026 et les slots auxiliaires Hermes.
+# Modifiez ce fichier YAML pour ajouter une composition ou un challenger DRH
+# sans toucher au code Python ni à l'interface web (:8095).
+# =============================================================================
+
+version: "1.0"
+matrix_reference: "Matrice DRH IA 06/12/2026"
+litellm_proxy_url: "http://localhost:4000/v1"
+drh_journal_path: "A:\\obsidian\\dsh-vault\\06-journal\\TESTS_MODELES_DRH.md"
+
+machines:
+  rog_flow:
+    id: rog_flow
+    label: "ROG Flow (RTX 4070 8 Go)"
+    vram_budget_gb: 6
+    aux_nano_max_vram_gb: 4
+    ram_gb: 32
+    supports_comfyui_48gb: false
+    description: "Portable nomade — plafond strict <= 6 Go VRAM, Cloud OpenRouter pour High/Max, interdit Nemotron 30B et ComfyUI 48 Go."
+  epyc:
+    id: epyc
+    label: "Station EPYC Souveraine (48 Go VRAM)"
+    vram_budget_gb: 48
+    ram_gb: 256
+    supports_comfyui_48gb: true
+    description: "Station souveraine — Phases exclusives Phase 1 Code (44-48 Go DeepSeek-1017-Maya) vs Phase 2 ComfyUI (48 Go). Jamais Qwen4-35B-A3B local simultané avec DeepSeek-1017-Maya."
+
+tiers:
+  local_pur:
+    id: local_pur
+    label: "Local Pur"
+    description: "Zéro fuite Cloud : exécution 100 % locale (sur EPYC, auxiliaires en séquentiel sur le modèle résident ; sur ROG Flow, strict <= 6 Go)."
+  moyen:
+    id: moyen
+    label: "Moyen"
+    description: "Équilibre coût/latence : local léger + Cloud économique (Qwen4-35B-A3B / DeepSeek 1017)."
+  high:
+    id: high
+    label: "High"
+    description: "Production standard : DeepSeek 1017 / GLM-5.3 / MiMo-V2.6-Pro (ou Maya 44 Go souverain sur EPYC)."
+  max:
+    id: max
+    label: "Max"
+    description: "Décisions irréversibles & QA critique : Kimi K3.1 Pro (high/max) + Hy4 finance + MiMo QA visuelle (MoA 3 modèles)."
+
+# =============================================================================
+# GARDE-FOUS VRAM (vérifiés avant toute génération LiteLLM)
+# =============================================================================
+vram_guardrails:
+  rog_flow:
+    max_vram_gb: 6
+    aux_nano_max_vram_gb: 4
+    forbidden_local_patterns:
+      - "nemotron*30b*"
+      - "*nemotron-3.5-lightning*"
+      - "*comfyui*48*"
+      - "*deepseek-1017-maya*"
+  epyc:
+    max_vram_gb: 48
+    exclusive_phases:
+      - phase1_code_48gb
+      - phase2_comfyui_48gb
+    forbidden_co_residency:
+      - pair: ["deepseek-1017-maya", "qwen4-35b-a3b-local"]
+        reason: "Interdit de charger Qwen4-35B-A3B en local simultanément avec DeepSeek-1017-Maya (44 Go VRAM résident) : provoque un swap VRAM/RAM."
+
+# =============================================================================
+# MAPPING EXPLICITE DES SLOTS AUXILIAIRES HERMES AGENT (auxiliary.*)
+# 0 Mo VRAM au repos — inclut impérativement les 3 slots cachés hors UI Desktop :
+# background_review, goal_judge, monitor.
+# =============================================================================
+hermes_auxiliary_mapping:
+  idle_vram_mb: 0
+  hidden_from_desktop_ui:
+    - background_review
+    - goal_judge
+    - monitor
+  excluded_non_llm_slots:
+    - slot: web_extract
+      reason: "Extraction HTML/DOM déterministe (sans appel LLM)."
+    - slot: skills_hub
+      reason: "Indexation/recherche catalogue de compétences sans LLM."
+    - slot: session_search
+      reason: "Recherche plein-texte/FTS5 locale dans l'historique de sessions (sans LLM)."
+  alias_policies:
+    role-aux-nano:
+      thinking: false
+      description: "Micro-tâches sans thinking (titres, validations rapides, routage, monitoring, voix)."
+      fallback_chain:
+        - role-aux-nano-cloud
+        - role-fast-cloud
+      routing_by_machine:
+        rog_flow:
+          local_pur: "Ollama <= 4 Go (Inkling Mini)"
+          moyen: "Ollama <= 4 Go (Inkling Mini) -> Cloud léger"
+          high: "Ollama <= 4 Go (Inkling Mini) -> Cloud léger"
+          max: "Cloud léger Qwen4-35B-A3B (0 Mo VRAM)"
+        epyc:
+          local_pur: "DeepSeek-1017-Maya résident séquentiel (0 swap)"
+          moyen: "Cloud Qwen4-35B-A3B pendant DeepSeek (0 swap) / local hors DeepSeek"
+          high: "Cloud Qwen4-35B-A3B pendant DeepSeek (0 swap)"
+          max: "Cloud Qwen4-35B-A3B pendant DeepSeek (0 swap)"
+    role-aux-mid:
+      thinking: false
+      description: "Tâches de fond et gestion de contexte sans thinking lourd."
+      fallback_chain:
+        - role-aux-mid-cloud
+        - role-planner
+      routing_by_machine:
+        rog_flow:
+          local_pur: "Ollama <= 6 Go (Inkling Mini séquentiel)"
+          moyen: "Cloud éco Qwen4-35B-A3B / DeepSeek (0 Mo VRAM)"
+          high: "Cloud éco Qwen4-35B-A3B / DeepSeek (0 Mo VRAM)"
+          max: "Cloud éco DeepSeek 1017 (0 Mo VRAM)"
+        epyc:
+          local_pur: "DeepSeek-1017-Maya résident séquentiel (0 swap)"
+          moyen: "Cloud éco Qwen4-35B-A3B pendant DeepSeek / Qwen4-35B-A3B local hors DeepSeek"
+          high: "Cloud éco Qwen4-35B-A3B pendant DeepSeek (0 swap)"
+          max: "Cloud éco Qwen4-35B-A3B / DeepSeek (0 swap)"
+    role-review:
+      thinking: false
+      description: "Revue de code dédiée (/review) alignée sur DeepSeek 1017."
+      fallback_chain:
+        - role-planner
+        - role-architect
+      routing_by_machine:
+        rog_flow:
+          local_pur: "Ollama <= 6 Go (Inkling Mini)"
+          moyen: "DeepSeek 1017 (Cloud OpenRouter)"
+          high: "DeepSeek 1017 (Cloud OpenRouter)"
+          max: "Kimi K3.1 Pro (Cloud OpenRouter)"
+        epyc:
+          local_pur: "DeepSeek-1017-Maya résident (0 swap)"
+          moyen: "DeepSeek-1017-Maya résident (0 swap)"
+          high: "DeepSeek-1017-Maya résident (0 swap)"
+          max: "DeepSeek-1017-Maya + revue Kimi K3.1 Pro"
+    role-vision:
+      thinking: false
+      description: "Analyse visuelle & QA captures (MiMo-V2.6-Pro)."
+      fallback_chain:
+        - role-architect-vision
+      routing_by_machine:
+        rog_flow:
+          local_pur: "PaddleOCR + NuExtract3 (Cloud désactivé)"
+          moyen: "MiMo-V2.6-Pro (Cloud OpenRouter)"
+          high: "MiMo-V2.6-Pro (Cloud OpenRouter)"
+          max: "MiMo-V2.6-Pro (Cloud OpenRouter)"
+        epyc:
+          local_pur: "PaddleOCR + NuExtract3 (Cloud désactivé)"
+          moyen: "MiMo-V2.6-Pro (Cloud OpenRouter)"
+          high: "MiMo-V2.6-Pro (Cloud OpenRouter)"
+          max: "MiMo-V2.6-Pro (Cloud OpenRouter)"
+  slots:
+    # --- role-aux-nano (6 slots) ---
+    - slot: title_generation
+      alias: role-aux-nano
+      hidden_from_desktop_ui: false
+      purpose: "Nommage concis des sessions et fils de discussion."
+    - slot: approval
+      alias: role-aux-nano
+      hidden_from_desktop_ui: false
+      purpose: "Pré-filtrage rapide des demandes d'approbation d'outils."
+    - slot: profile_describer
+      alias: role-aux-nano
+      hidden_from_desktop_ui: false
+      purpose: "Synthèse courte des profils utilisateur/agent."
+    - slot: group_router
+      alias: role-aux-nano
+      hidden_from_desktop_ui: false
+      purpose: "Aiguillage léger multi-agents / groupes."
+    - slot: monitor
+      alias: role-aux-nano
+      hidden_from_desktop_ui: true
+      purpose: "[Caché hors UI Desktop] Surveillance de santé et détection de blocage."
+    - slot: voice_chat
+      alias: role-aux-nano
+      hidden_from_desktop_ui: false
+      purpose: "Réponses vocales ultra-courtes à faible latence."
+    # --- role-aux-mid (7 slots) ---
+    - slot: compression
+      alias: role-aux-mid
+      hidden_from_desktop_ui: false
+      purpose: "Compactage et résumé de contexte longue session."
+    - slot: background_review
+      alias: role-aux-mid
+      hidden_from_desktop_ui: true
+      purpose: "[Caché hors UI Desktop] Revue asynchrone en arrière-plan des sorties."
+    - slot: curator
+      alias: role-aux-mid
+      hidden_from_desktop_ui: false
+      purpose: "Curation mémoire et extraction de faits durables."
+    - slot: goal_judge
+      alias: role-aux-mid
+      hidden_from_desktop_ui: true
+      purpose: "[Caché hors UI Desktop] Évaluation de l'atteinte des objectifs (/goal)."
+    - slot: triage_specifier
+      alias: role-aux-mid
+      hidden_from_desktop_ui: false
+      purpose: "Triage initial et reformulation de spécifications."
+    - slot: kanban_decomposer
+      alias: role-aux-mid
+      hidden_from_desktop_ui: false
+      purpose: "Découpage d'une demande en sous-tâches Kanban."
+    - slot: mcp
+      alias: role-aux-mid
+      hidden_from_desktop_ui: false
+      purpose: "Orchestration auxiliaire des appels MCP en arrière-plan."
+    # --- role-review & role-vision (2 slots) ---
+    - slot: review
+      alias: role-review
+      hidden_from_desktop_ui: false
+      purpose: "Revue de code (/review) via DeepSeek 1017 / résident."
+    - slot: vision
+      alias: role-vision
+      hidden_from_desktop_ui: false
+      purpose: "Compréhension visuelle, captures et QA UI (MiMo-V2.6-Pro)."
+
+# =============================================================================
+# LES 6 COMPOSITIONS MÉTIER + 7E TUILE BANC D'ESSAI / VEILLE DRH
+# =============================================================================
+compositions:
+  - id: comp_1_site_code
+    number: 1
+    icon: "💻"
+    name: "Site & Code (3 harnais)"
+    short_name: "Site / Code"
+    category: "metier"
+    description: "Développement full-stack orchestré par les 3 harnais (Hermes router -> DSH planner -> OpenCode coder) avec revue croisée."
+    epyc_phase: phase1_code_48gb
+    uses_deepseek_resident_on_epyc: true
+    supports_phase2_comfyui_option: false
+    default_tier: high
+    estimated_vram_gb:
+      rog_flow:
+        local_pur: 4.5
+        moyen: 4.0
+        high: 4.0
+        max: 2.0
+      epyc:
+        local_pur: 44.0
+        moyen: 44.0
+        high: 44.0
+        max: 44.0
+    main_slots:
+      - role: role-router
+        harness: "Hermes (Boucle 1)"
+        purpose: "Triage, détection de skills, cadrage Obsidian"
+      - role: role-planner
+        harness: "DSH Planner (Boucle 2)"
+        purpose: "Spécification & décomposition (escalade max 2 A/R -> Kimi)"
+      - role: role-coder
+        harness: "OpenCode (Boucle 3)"
+        purpose: "Écriture & patchs de code (GLM-5.3 [Essai] / DeepSeek 1017)"
+      - role: role-architect
+        harness: "Architecte / MoA"
+        purpose: "Arbitrages d'architecture irréversibles (Kimi K3.1 Pro)"
+      - role: role-vision
+        harness: "QA Visuelle"
+        purpose: "Vérification visuelle des écrans (MiMo-V2.6-Pro)"
+      - role: role-review
+        harness: "Hermes /review"
+        purpose: "Revue croisée automatisée des diffs"
+
+  - id: comp_2_catalogue
+    number: 2
+    icon: "📚"
+    name: "Catalogue Complet (+ option Phase 2 ComfyUI)"
+    short_name: "Catalogue"
+    category: "metier"
+    description: "Enrichissement fiches produits, normalisation attributs, QA visuelle et option Phase 2 ComfyUI (détourage/upscale exclusif 48 Go sur EPYC)."
+    epyc_phase: phase1_code_48gb
+    uses_deepseek_resident_on_epyc: true
+    supports_phase2_comfyui_option: true
+    phase2_option_label: "Option Phase 2 ComfyUI (détourage / upscale — exclusif 48 Go EPYC)"
+    default_tier: high
+    estimated_vram_gb:
+      rog_flow:
+        local_pur: 5.5
+        moyen: 4.0
+        high: 4.0
+        max: 2.0
+      epyc:
+        local_pur: 44.0
+        moyen: 44.0
+        high: 44.0
+        max: 44.0
+    phase2_epyc_vram_gb: 48.0
+    main_slots:
+      - role: role-router
+        harness: "Triage catalogue"
+        purpose: "Classification familles produits & références"
+      - role: role-rag
+        harness: "RAG Fiches & FDS"
+        purpose: "Recherche BGE-M3 + Reranker dans gammes et fiches techniques"
+      - role: role-planner
+        harness: "Rédacteur structuré"
+        purpose: "Génération fiches produits normalisées SEO/PIM"
+      - role: role-vision
+        harness: "QA Visuelle Produits"
+        purpose: "Contrôle photos, packshots et détourages (MiMo-V2.6-Pro)"
+
+  - id: comp_3_plv
+    number: 3
+    icon: "🎨"
+    name: "PLV & Fiches Techniques"
+    short_name: "PLV"
+    category: "metier"
+    description: "Création de supports PLV, argumentaires techniques peintures/résines et contrôle visuel avant impression."
+    epyc_phase: phase1_code_48gb
+    uses_deepseek_resident_on_epyc: false
+    supports_phase2_comfyui_option: false
+    default_tier: high
+    estimated_vram_gb:
+      rog_flow:
+        local_pur: 5.0
+        moyen: 4.0
+        high: 2.0
+        max: 2.0
+      epyc:
+        local_pur: 32.0
+        moyen: 26.0
+        high: 26.0
+        max: 4.0
+    main_slots:
+      - role: role-fast
+        harness: "Synthèse rapide"
+        purpose: "Extraction caractéristiques clés (rendement, séchage, supports)"
+      - role: role-rag
+        harness: "Base technique"
+        purpose: "Croisement FDS / FT existantes via BGE-M3 + Reranker"
+      - role: role-planner
+        harness: "Rédaction PLV"
+        purpose: "Copywriting structuré et comparatifs produits"
+      - role: role-vision
+        harness: "QA Maquette PLV"
+        purpose: "Vérification mise en page & lisibilité (MiMo-V2.6-Pro)"
+      - role: role-architect
+        harness: "Validation finale"
+        purpose: "Contrôle cohérence réglementaire et positionnement"
+
+  - id: comp_4_tarifs
+    number: 4
+    icon: "📊"
+    name: "Tarifs Déterministe (PDF → Excel)"
+    short_name: "Tarifs"
+    category: "metier"
+    description: "Extraction déterministe de grilles tarifaires fournisseurs (PaddleOCR + NuExtract3 + moteur déclaratif, zéro hallucination)."
+    epyc_phase: phase1_code_48gb
+    uses_deepseek_resident_on_epyc: false
+    supports_phase2_comfyui_option: false
+    default_tier: moyen
+    estimated_vram_gb:
+      rog_flow:
+        local_pur: 5.5
+        moyen: 5.5
+        high: 5.5
+        max: 4.0
+      epyc:
+        local_pur: 24.0
+        moyen: 24.0
+        high: 24.0
+        max: 24.0
+    main_slots:
+      - role: role-fast
+        harness: "Extraction / NuExtract3"
+        purpose: "Normalisation déterministe colonnes & unités (cap <= 32K)"
+      - role: role-planner
+        harness: "Contrôle cohérence"
+        purpose: "Vérification remises, conditionnements et écarts de prix"
+      - role: role-vision
+        harness: "Escalade tableaux complexes"
+        purpose: "Lecture visuelle multi-colonnes sur PDF complexes (MiMo-V2.6-Pro)"
+
+  - id: comp_5_compta_apd
+    number: 5
+    icon: "🧾"
+    name: "Compta APD (4 sociétés)"
+    short_name: "Compta APD"
+    category: "metier"
+    description: "Pipeline comptable multi-sociétés (HOLDING_APD, SAS_APD, SCI_APD, SAS_RPD) : rapprochement bancaire, TVA et audit financier."
+    epyc_phase: phase1_code_48gb
+    uses_deepseek_resident_on_epyc: true
+    supports_phase2_comfyui_option: false
+    default_tier: high
+    estimated_vram_gb:
+      rog_flow:
+        local_pur: 5.5
+        moyen: 4.5
+        high: 4.5
+        max: 2.0
+      epyc:
+        local_pur: 44.0
+        moyen: 44.0
+        high: 44.0
+        max: 44.0
+    main_slots:
+      - role: role-fast
+        harness: "Triage pièces & OCR"
+        purpose: "Classification factures / relevés OFX / LCR par société"
+      - role: role-rag
+        harness: "Règles comptables"
+        purpose: "Consultation règles apprises & plan comptable PCG"
+      - role: role-planner
+        harness: "Rapprochement"
+        purpose: "Propositions d'imputation et rapprochement combinatoire"
+      - role: role-architect-finance
+        harness: "Audit Finance (Hy4)"
+        purpose: "Contrôle fiscal/TVA/CA12 (Hy4 reasoning_effort=high)"
+      - role: role-vision
+        harness: "OCR Visuel Factures"
+        purpose: "Escalade sur scans dégradés (MiMo-V2.6-Pro)"
+
+  - id: comp_6_media_comfyui
+    number: 6
+    icon: "🎬"
+    name: "Montage & Création d'Image Locale (ComfyUI 48 Go / Cloud)"
+    short_name: "Image / ComfyUI"
+    category: "metier"
+    description: "Génération visuelle, retouche et montage. Sur EPYC : Phase 2 ComfyUI exclusive 48 Go (LLM résident déchargé, auxiliaires Cloud). Sur ROG Flow : Cloud uniquement."
+    epyc_phase: phase2_comfyui_48gb
+    uses_deepseek_resident_on_epyc: false
+    requires_comfyui_48gb_on_epyc: true
+    supports_phase2_comfyui_option: false
+    default_tier: high
+    estimated_vram_gb:
+      rog_flow:
+        local_pur: 4.0
+        moyen: 2.0
+        high: 2.0
+        max: 2.0
+      epyc:
+        local_pur: 48.0
+        moyen: 48.0
+        high: 48.0
+        max: 48.0
+    main_slots:
+      - role: role-vision
+        harness: "Direction artistique / QA"
+        purpose: "Analyse rendus, textures époxy/peintures & QA (MiMo-V2.6-Pro)"
+      - role: role-fast
+        harness: "Prompting & Batch"
+        purpose: "Enrichissement prompts ComfyUI (Cloud pendant Phase 2 EPYC)"
+      - role: role-planner
+        harness: "Storyboard / Montage"
+        purpose: "Séquençage scènes et paramètres de rendu (Cloud pendant Phase 2 EPYC)"
+
+  - id: comp_7_banc_essai_drh
+    number: 7
+    icon: "🧪"
+    name: "Banc d'Essai / Veille DRH (Titulaire vs Challengers)"
+    short_name: "Banc d'Essai DRH"
+    category: "drh_bench"
+    description: "Comparaison contrôlée Titulaire vs Challengers par rôle, surcharges LiteLLM temporaires et notation directe dans TESTS_MODELES_DRH.md."
+    epyc_phase: phase1_code_48gb
+    uses_deepseek_resident_on_epyc: true
+    supports_phase2_comfyui_option: false
+    default_tier: high
+    estimated_vram_gb:
+      rog_flow:
+        local_pur: 5.0
+        moyen: 4.0
+        high: 4.0
+        max: 2.0
+      epyc:
+        local_pur: 44.0
+        moyen: 44.0
+        high: 44.0
+        max: 44.0
+    main_slots:
+      - role: role-architect
+        harness: "Architecte / MoA"
+        purpose: "Benchmark décisions archi & finance"
+      - role: role-planner
+        harness: "Planificateur"
+        purpose: "Benchmark décomposition & escalade <= 2 A/R"
+      - role: role-coder
+        harness: "Codeur"
+        purpose: "Benchmark patches & revue croisée"
+      - role: role-vision
+        harness: "Vision / QA"
+        purpose: "Benchmark OCR complexe & QA UI"
+      - role: role-fast
+        harness: "Rapide / Router"
+        purpose: "Benchmark latence & respect cap <= 32K"
+      - role: role-rag
+        harness: "Synthèse RAG"
+        purpose: "Benchmark précision citations & long contexte"
+      - role: role-aux-nano
+        harness: "Hermes Aux Nano"
+        purpose: "Benchmark micro-tâches sans thinking"
+      - role: role-aux-mid
+        harness: "Hermes Aux Mid"
+        purpose: "Benchmark compression / goal_judge / background_review"
+    drh_bench_matrix:
+      role-architect:
+        titulaire:
+          label: "Kimi K3.1 Pro (high/max)"
+          slug: "openrouter/moonshotai/kimi-k3.1-pro"
+          vram_gb: 0
+        challengers:
+          - label: "Hy4 Finance/Agentique (high)"
+            slug: "openrouter/tencent/hy4-high"
+            vram_gb: 0
+          - label: "Claude Sonnet 4 (secours ultime)"
+            slug: "openrouter/anthropic/claude-sonnet-4"
+            vram_gb: 0
+      role-planner:
+        titulaire:
+          label: "DeepSeek 1017 (V4.1 Flash)"
+          slug: "openrouter/deepseek/deepseek-v4.1-flash-1017"
+          vram_gb: 0
+        challengers:
+          - label: "Kimi K3.1 Pro (medium)"
+            slug: "openrouter/moonshotai/kimi-k3.1-pro"
+            vram_gb: 0
+          - label: "DeepSeek-1017-Maya (EPYC local 44 Go)"
+            slug: "openai/deepseek-1017-maya"
+            vram_gb: 44
+      role-coder:
+        titulaire:
+          label: "GLM-5.3 [Période d'essai]"
+          slug: "openrouter/z-ai/glm-5.3"
+          vram_gb: 0
+        challengers:
+          - label: "DeepSeek 1017 (repli logique lourde)"
+            slug: "openrouter/deepseek/deepseek-v4.1-flash-1017"
+            vram_gb: 0
+          - label: "Inkling Mini (ROG Flow <= 6 Go micro-édits)"
+            slug: "ollama/inkling-mini"
+            vram_gb: 4
+      role-vision:
+        titulaire:
+          label: "MiMo-V2.6-Pro (QA visuelle)"
+          slug: "openrouter/xiaomi/mimo-v2.6-pro"
+          vram_gb: 0
+        challengers:
+          - label: "Gemini 3.8 Flash (multimodal)"
+            slug: "openrouter/google/gemini-3.8-flash"
+            vram_gb: 0
+      role-fast:
+        titulaire:
+          label: "Qwen4-35B-A3B [Essai] (<= 32K)"
+          slug: "openrouter/qwen/qwen4-35b-a3b"
+          vram_gb: 0
+        challengers:
+          - label: "Inkling Mini (local <= 4 Go)"
+            slug: "ollama/inkling-mini"
+            vram_gb: 4
+          - label: "Qwen 4.0 4B-8B [Essai] (local <= 6 Go)"
+            slug: "ollama/qwen4:8b"
+            vram_gb: 5.5
+      role-rag:
+        titulaire:
+          label: "DeepSeek 1017 (long contexte Cloud)"
+          slug: "openrouter/deepseek/deepseek-v4.1-flash-1017"
+          vram_gb: 0
+        challengers:
+          - label: "Nemotron 3.5 Lightning 30B [Essai EPYC uniquement]"
+            slug: "ollama/nemotron-3.5-lightning:30b"
+            vram_gb: 22
+          - label: "Qwen4-35B-A3B (Cloud)"
+            slug: "openrouter/qwen/qwen4-35b-a3b"
+            vram_gb: 0
+      role-aux-nano:
+        titulaire:
+          label: "Inkling Mini <= 4 Go / Cloud Qwen4-35B-A3B"
+          slug: "openrouter/qwen/qwen4-35b-a3b"
+          vram_gb: 0
+        challengers:
+          - label: "Inkling Mini local (<= 4 Go)"
+            slug: "ollama/inkling-mini"
+            vram_gb: 4
+          - label: "Qwen 4.0 4B [Essai] (<= 4 Go)"
+            slug: "ollama/qwen4:4b"
+            vram_gb: 3.5
+      role-aux-mid:
+        titulaire:
+          label: "Qwen4-35B-A3B Cloud éco (0 Mo VRAM)"
+          slug: "openrouter/qwen/qwen4-35b-a3b"
+          vram_gb: 0
+        challengers:
+          - label: "DeepSeek 1017 Cloud (sans thinking lourd)"
+            slug: "openrouter/deepseek/deepseek-v4.1-flash-1017"
+            vram_gb: 0
+          - label: "Qwen4-35B-A3B local (EPYC hors DeepSeek uniquement)"
+            slug: "ollama/qwen4:35b-a3b"
+            vram_gb: 24

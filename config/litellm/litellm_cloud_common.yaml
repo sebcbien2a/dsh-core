@@ -203,6 +203,85 @@ model_list:
       tier: medium
       matrix_label: "OpenRouter Long Context (Cloud)"
 
+  # --- Slots auxiliaires Hermes Agent (auxiliary.*) --------------------------
+  # role-aux-nano : micro-tâches sans thinking (title, approval, monitor, voice_chat)
+  - model_name: role-aux-nano
+    litellm_params:
+      model: os.environ/LITELLM_AUX_NANO_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 4096
+    model_info:
+      tier: aux_nano
+      thinking: false
+      vram_idle_mb: 0
+      hermes_slots:
+        - title_generation
+        - approval
+        - profile_describer
+        - group_router
+        - monitor
+        - voice_chat
+      matrix_label: "Cloud léger sans thinking (Qwen4-35B-A3B)"
+
+  - model_name: role-aux-nano-cloud
+    litellm_params:
+      model: os.environ/LITELLM_AUX_NANO_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 4096
+    model_info:
+      tier: aux_nano
+      thinking: false
+      vram_idle_mb: 0
+      matrix_label: "Cloud léger sans thinking (fallback)"
+
+  # role-aux-mid : fond/contexte (compression, background_review, curator, goal_judge...)
+  - model_name: role-aux-mid
+    litellm_params:
+      model: os.environ/LITELLM_AUX_MID_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 16384
+    model_info:
+      tier: aux_mid
+      thinking: false
+      vram_idle_mb: 0
+      hermes_slots:
+        - compression
+        - background_review
+        - curator
+        - goal_judge
+        - triage_specifier
+        - kanban_decomposer
+        - mcp
+      matrix_label: "Cloud éco sans thinking lourd (Qwen4-35B-A3B / DeepSeek)"
+
+  - model_name: role-aux-mid-cloud
+    litellm_params:
+      model: os.environ/LITELLM_AUX_MID_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 16384
+    model_info:
+      tier: aux_mid
+      thinking: false
+      vram_idle_mb: 0
+      matrix_label: "Cloud éco sans thinking lourd (fallback)"
+
+  # role-review : auxiliary.review (/review de code, aligné sur role-planner)
+  - model_name: role-review
+    litellm_params:
+      model: os.environ/LITELLM_REVIEW_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: high
+      vram_idle_mb: 0
+      hermes_slots:
+        - review
+      matrix_label: "DeepSeek 1017 (/review de code)"
+
 litellm_settings:
   drop_params: true
   num_retries: 2
@@ -226,6 +305,15 @@ litellm_settings:
     - role-rag:
         - role-rag-cloud
         - role-planner
+    - role-aux-nano:
+        - role-aux-nano-cloud
+        - role-fast-cloud
+    - role-aux-mid:
+        - role-aux-mid-cloud
+        - role-planner
+    - role-review:
+        - role-planner
+        - role-architect
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

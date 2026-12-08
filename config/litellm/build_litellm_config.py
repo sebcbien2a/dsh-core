@@ -43,6 +43,14 @@ REQUIRED_ROLE_ALIASES: tuple[str, ...] = (
     "role-vision",
 )
 
+REQUIRED_AUX_ALIASES: tuple[str, ...] = (
+    "role-aux-nano",
+    "role-aux-mid",
+    "role-review",
+)
+
+SUPPORTED_TIERS: tuple[str, ...] = ("local_pur", "moyen", "high", "max")
+
 
 def _load_yaml(path: Path) -> dict[str, Any]:
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -87,7 +95,11 @@ def _validate_merged(
 ) -> None:
     models = merged.get("model_list") or []
     names = {entry.get("model_name") for entry in models if isinstance(entry, dict)}
-    missing = [alias for alias in REQUIRED_ROLE_ALIASES if alias not in names]
+    missing = [
+        alias
+        for alias in (*REQUIRED_ROLE_ALIASES, *REQUIRED_AUX_ALIASES)
+        if alias not in names
+    ]
     if missing:
         raise ValueError(f"Missing required LiteLLM role aliases: {missing}")
 
@@ -103,6 +115,15 @@ def _validate_merged(
                     f"ROG Flow VRAM budget exceeded ({vram} GB > {max_vram} GB) "
                     f"for {entry.get('model_name')}"
                 )
+            if (
+                entry.get("model_name") == "role-aux-nano"
+                and info.get("tier") == "local_light"
+                and vram is not None
+                and float(vram) > 4.0
+            ):
+                raise ValueError(
+                    f"ROG Flow role-aux-nano VRAM budget exceeded ({vram} GB > 4 GB)"
+                )
             model_ref = str(params.get("model") or "").lower()
             label = str(info.get("matrix_label") or "").lower()
             for pat in forbidden:
@@ -113,6 +134,30 @@ def _validate_merged(
                     raise ValueError(
                         f"Forbidden model pattern {pat!r} on ROG Flow: "
                         f"{entry.get('model_name')}"
+                    )
+
+    if profile == "epyc":
+        by_name = {
+            entry.get("model_name"): entry for entry in models if isinstance(entry, dict)
+        }
+        planner_model = str(
+            (by_name.get("role-planner") or {}).get("litellm_params", {}).get("model", "")
+        ).lower()
+        deepseek_resident = "epyc_planner_local" in planner_model or "deepseek-1017" in planner_model
+        if deepseek_resident:
+            for aux_name in ("role-aux-nano", "role-aux-mid"):
+                aux_entry = by_name.get(aux_name) or {}
+                aux_params = aux_entry.get("litellm_params") or {}
+                aux_model = str(aux_params.get("model") or "").lower()
+                aux_base = str(aux_params.get("api_base") or "").lower()
+                is_local_qwen4 = (
+                    ("epyc_aux_local" in aux_model or "ollama/qwen4" in aux_model)
+                    and "openrouter.ai" not in aux_base
+                )
+                if is_local_qwen4:
+                    raise ValueError(
+                        f"EPYC VRAM guardrail: {aux_name} cannot run local Qwen4-35B-A3B "
+                        "simultaneously with resident DeepSeek-1017-Maya (44 GB VRAM)"
                     )
 
 

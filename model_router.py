@@ -44,6 +44,7 @@ class LiteLLMRole(str, Enum):
 
 
 LITELLM_ROLE_ALIASES: tuple[str, ...] = tuple(role.value for role in LiteLLMRole)
+LITELLM_AUX_ALIASES: tuple[str, ...] = ("role-aux-nano", "role-aux-mid", "role-review")
 DEFAULT_LITELLM_API_BASE = "http://localhost:4000/v1"
 LITELLM_API_BASE_ENV = "LITELLM_API_BASE"
 LITELLM_API_KEY_ENV = "LITELLM_MASTER_KEY"
@@ -91,7 +92,7 @@ def resolve_litellm_alias(
     if isinstance(role, ModelRole):
         return MODEL_ROLE_TO_LITELLM_ALIAS[role]
     cleaned = str(role).strip().lower()
-    if cleaned in LITELLM_ROLE_ALIASES or cleaned in {"role-embed", "role-rerank", "role-coder-local"}:
+    if cleaned in LITELLM_ROLE_ALIASES or cleaned in LITELLM_AUX_ALIASES or cleaned in {"role-embed", "role-rerank", "role-coder-local"}:
         return cleaned
     try:
         return MODEL_ROLE_TO_LITELLM_ALIAS[ModelRole(cleaned)]

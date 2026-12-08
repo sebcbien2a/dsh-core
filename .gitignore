@@ -63,3 +63,5 @@ Sans titre.base
 
 # Config LiteLLM générée par config/litellm/build_litellm_config.py
 config/litellm/.generated_config.yaml
+
+config/litellm/.active_tile.json

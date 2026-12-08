@@ -82,6 +82,34 @@ model_list:
       tier: medium
       matrix_label: "BGE-M3/Reranker locaux + synthèse Cloud léger (sans Nemotron 30B)"
 
+  # --- Slots auxiliaires Hermes sur ROG Flow (<= 4 Go local ou 0 Mo Cloud) ---
+  - model_name: role-aux-nano
+    litellm_params:
+      model: os.environ/LITELLM_ROG_AUX_NANO_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+      max_tokens: 4096
+    model_info:
+      tier: local_light
+      thinking: false
+      max_vram_gb: 4
+      vram_idle_mb: 0
+      matrix_label: "ROG Flow local <= 4 Go sans thinking (fallback Cloud léger)"
+      cloud_fallback: role-aux-nano-cloud
+
+  # role-aux-mid & role-review héritent de la Base Cloud Commune (0 Mo VRAM)
+  - model_name: role-aux-mid
+    litellm_params:
+      model: os.environ/LITELLM_AUX_MID_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 16384
+    model_info:
+      tier: aux_mid
+      thinking: false
+      vram_idle_mb: 0
+      matrix_label: "Cloud éco Qwen4-35B-A3B / DeepSeek (0 Mo VRAM ROG Flow)"
+      cloud_fallback: role-planner
+
 litellm_settings:
   fallbacks:
     - role-router:
@@ -98,3 +126,12 @@ litellm_settings:
     - role-rag:
         - role-rag-cloud
         - role-planner
+    - role-aux-nano:
+        - role-aux-nano-cloud
+        - role-fast-cloud
+    - role-aux-mid:
+        - role-aux-mid-cloud
+        - role-planner
+    - role-review:
+        - role-planner
+        - role-architect
