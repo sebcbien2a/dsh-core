@@ -1,0 +1,241 @@
+# Bloc auxiliary: généré par DSH Tuile Switcher (rog_flow / comp_1_site_code / high)
+# Phase VRAM : rog_flow_6gb_cap | 0 Mo VRAM au repos
+# Inclut les 3 slots cachés hors UI Desktop : background_review, goal_judge, monitor
+# Exclut les 3 slots sans LLM : web_extract, skills_hub, session_search
+auxiliary:
+  title_generation:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-nano
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-nano-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-fast-cloud
+    extra_body:
+      reasoning_effort: none
+  approval:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-nano
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-nano-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-fast-cloud
+    extra_body:
+      reasoning_effort: none
+  profile_describer:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-nano
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-nano-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-fast-cloud
+    extra_body:
+      reasoning_effort: none
+  group_router:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-nano
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-nano-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-fast-cloud
+    extra_body:
+      reasoning_effort: none
+  monitor:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-nano
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-nano-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-fast-cloud
+    extra_body:
+      reasoning_effort: none
+  voice_chat:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-nano
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-nano-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-fast-cloud
+    extra_body:
+      reasoning_effort: none
+  compression:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-mid
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-mid-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    extra_body:
+      reasoning_effort: none
+  background_review:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-mid
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-mid-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    extra_body:
+      reasoning_effort: none
+  curator:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-mid
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-mid-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    extra_body:
+      reasoning_effort: none
+  goal_judge:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-mid
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-mid-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    extra_body:
+      reasoning_effort: none
+  triage_specifier:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-mid
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-mid-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    extra_body:
+      reasoning_effort: none
+  kanban_decomposer:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-mid
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-mid-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    extra_body:
+      reasoning_effort: none
+  mcp:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-aux-mid
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-aux-mid-cloud
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    extra_body:
+      reasoning_effort: none
+  review:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-review
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-planner
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-architect
+    extra_body:
+      reasoning_effort: none
+  vision:
+    provider: openai
+    base_url: http://localhost:4000/v1
+    api_key: ${LITELLM_MASTER_KEY}
+    model: role-vision
+    fallback_chain:
+    - provider: openai
+      base_url: http://localhost:4000/v1
+      api_key: ${LITELLM_MASTER_KEY}
+      model: role-architect-vision
+    extra_body:
+      reasoning_effort: none
