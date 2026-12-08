@@ -15,7 +15,12 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from pydantic import ValidationError
 
-from services.extraction_manager import InvoiceExtractionValidationError
+try:
+    from services.extraction_manager import InvoiceExtractionValidationError
+except ImportError:  # decoupled from apd-compta
+
+    class InvoiceExtractionValidationError(ValueError):  # type: ignore[no-redef]
+        pass
 
 FIELDS = ("fournisseur", "date", "ht", "tva", "ttc", "siret")
 MONEY_FIELDS = frozenset(("ht", "tva", "ttc"))

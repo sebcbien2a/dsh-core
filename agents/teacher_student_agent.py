@@ -1,27 +1,29 @@
 import os
 import uuid
 from datetime import datetime
-from typing import Optional, Dict, Any, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from pydantic import BaseModel, Field
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
-    PointStruct,
-    Filter,
     FieldCondition,
+    Filter,
     MatchValue,
+    PointStruct,
 )
 
-# Import des composants V8 (Usine à compétences)
-from repositories.skills_repository import SkillsRepository
 from agents.skill_creator_agent import SkillCreatorAgent
+from model_router import LiteLLMRole
+from repositories.skills_repository import SkillsRepository
 
 
 class TeacherStudentMetric(BaseModel):
     workflow: str
     task: str
 
-    base_model: str = os.getenv("BASE_MODEL")
+    base_model: str = Field(
+        default_factory=lambda: os.getenv("LITELLM_FAST_ROLE", LiteLLMRole.FAST.value)
+    )
     expert_model: Optional[str] = None
     supervisor_model: Optional[str] = None
 
@@ -42,11 +44,11 @@ class TeacherStudentMetric(BaseModel):
 class TeacherStudentAgent:
 
     def __init__(
-        self, 
-        qdrant_client: QdrantClient, 
-        langfuse_client=None
+        self,
+        qdrant_client: QdrantClient,
+        langfuse_client=None,
     ):
-        print(">>> INITIALISATION : TEACHER-STUDENT AGENT (PRODUCTION FUSIONNÉE V8) <<<")
+        print(">>> INITIALISATION : TEACHER-STUDENT AGENT (LITELLM ROLE ALIASES) <<<")
         self.qdrant = qdrant_client
         self.langfuse = langfuse_client
 
@@ -69,7 +71,7 @@ class TeacherStudentAgent:
             error_context=error_context,
         )
 
-        # 1. Succès du Modèle de Base
+        # 1. Succès du palier rapide (role-fast)
         if base_success:
             return self._record_metric(
                 metric,
@@ -79,9 +81,9 @@ class TeacherStudentAgent:
                 },
             )
 
-        # 2. Escalade vers l'Expert Local
+        # 2. Escalade vers le planificateur / expert (role-planner)
         metric.expert_used = True
-        metric.expert_model = os.getenv("EXPERT_MODEL")
+        metric.expert_model = os.getenv("LITELLM_PLANNER_ROLE", LiteLLMRole.PLANNER.value)
 
         expert_success, expert_resolution = self._run_escalation(
             model=metric.expert_model,
@@ -98,19 +100,20 @@ class TeacherStudentAgent:
                 },
             )
 
-        # 3. Escalade vers le Superviseur distant
+        # 3. Escalade ultime vers l'architecte (role-architect)
         metric.supervisor_used = True
-        metric.supervisor_model = os.getenv("SUPERVISOR_MODEL", "anthropic/claude-3-5-sonnet")
+        metric.supervisor_model = os.getenv(
+            "LITELLM_ARCHITECT_ROLE", LiteLLMRole.ARCHITECT.value
+        )
 
-        claude_success, supervisor_resolution = self._run_escalation(
+        architect_success, supervisor_resolution = self._run_escalation(
             model=metric.supervisor_model,
             context=error_context,
         )
 
-        if claude_success:
+        if architect_success:
             if self._should_create_skill(task):
                 metric.skill_created = True
-                # LE BRANCHEMENT V8 : Déclenchement effectif de la création de skill
                 self._trigger_skill_creation(
                     task=task,
                     context=error_context,
@@ -126,7 +129,6 @@ class TeacherStudentAgent:
                 },
             )
 
-        # Échec total
         return self._record_metric(
             metric,
             {
@@ -192,7 +194,7 @@ class TeacherStudentAgent:
         context: Optional[str],
         expert_resolution: Optional[str] = None,
     ):
-        """BRANCHEMENT V8 : Appel au SkillCreatorAgent."""
+        """Appel au SkillCreatorAgent."""
         print(f"[SKILL] Seuil atteint pour '{task}'. Création automatique de la compétence...")
         try:
             if self.qdrant:
@@ -204,7 +206,7 @@ class TeacherStudentAgent:
                     expert_resolution=expert_resolution,
                 )
                 if skill_id:
-                    print(f"[SKILL] ✅ Compétence générée et enregistrée dans Qdrant (ID: {skill_id})")
+                    print(f"[SKILL] Compétence générée et enregistrée dans Qdrant (ID: {skill_id})")
         except Exception as e:
             print(f"[SKILL] Erreur lors de l'appel au SkillCreatorAgent : {e}")
 
@@ -213,6 +215,6 @@ class TeacherStudentAgent:
         model: str,
         context: Optional[str],
     ) -> Tuple[bool, str]:
-        print(f"[ESCALATION] Appel du modèle {model}...")
+        print(f"[ESCALATION] Appel du rôle LiteLLM {model}...")
         resolution_text = f"Résolution experte par {model} pour l'erreur : {context}"
         return True, resolution_text

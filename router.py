@@ -1,23 +1,29 @@
 # router.py - Routeur d'agents V2 (Cascade locale et superviseur cloud)
 import re
 from typing import Any, Dict
-from model_router import ExecutionMode, ModelRole, resolve_model
+from model_router import (
+    ExecutionMode,
+    LiteLLMRole,
+    ModelRole,
+    resolve_litellm_alias,
+    resolve_model,
+)
 
 # ==========================================
-# 1. REGISTRE DES MODÈLES (FACILE À MODIFIER)
+# 1. REGISTRE DES RÔLES LITELLM (GITOPS)
 # ==========================================
 MODELS_REGISTRY = {
-    "vision_general": "",                  # Résolu par model_router ; aucun fallback
-    "executor_fast": "qwen3.5:9b",          # Tâches courantes, scripts rapides, MCP
-    "reasoning_expert": "qwen3.6:27b",      # Raisonnement lourd, refactoring complexe
-    "supervisor_cloud": "anthropic/claude-3-5-sonnet" # Audit, architecture, validation de SKILL
+    "vision_general": "",  # Résolu par model_router (ou role-vision via LiteLLM)
+    "executor_fast": resolve_litellm_alias(LiteLLMRole.FAST),
+    "reasoning_expert": resolve_litellm_alias(LiteLLMRole.PLANNER),
+    "supervisor_cloud": resolve_litellm_alias(LiteLLMRole.ARCHITECT),
 }
 
-# Import sécurisé du gestionnaire unifié
+# Import sécurisé du gestionnaire unifié (ne bloque pas si Qdrant est arrêté)
 try:
     from memory_manager import recuperer_contexte, find_skill
     HAS_MEMORY_MANAGER = True
-except ImportError:
+except Exception:
     HAS_MEMORY_MANAGER = False
 
 def detecter_complexite(prompt: str) -> str:

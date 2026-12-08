@@ -1,0 +1,231 @@
+# =============================================================================
+# DSH-Core — LiteLLM GitOps : Base Cloud Commune (OpenRouter)
+# Alignée sur la Matrice DRH IA du 06/12/2026
+# Tous les slugs OpenRouter sont surchargeables via .env (périodes d'essai).
+# =============================================================================
+
+model_list:
+  # --- role-architect : Kimi K3.1 Pro (archi/code : medium / high / max) -----
+  - model_name: role-architect
+    litellm_params:
+      model: os.environ/LITELLM_ARCHITECT_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      reasoning_effort: high
+    model_info:
+      tier: max
+      provider_role: architect_primary
+      matrix_label: "Kimi K3.1 Pro"
+      moa_irreversible_only: true
+
+  - model_name: role-architect-medium
+    litellm_params:
+      model: os.environ/LITELLM_ARCHITECT_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      reasoning_effort: medium
+    model_info:
+      tier: medium
+      matrix_label: "Kimi K3.1 Pro (medium)"
+
+  - model_name: role-architect-high
+    litellm_params:
+      model: os.environ/LITELLM_ARCHITECT_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      reasoning_effort: high
+    model_info:
+      tier: high
+      matrix_label: "Kimi K3.1 Pro (high)"
+
+  - model_name: role-architect-max
+    litellm_params:
+      model: os.environ/LITELLM_ARCHITECT_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      reasoning_effort: high
+    model_info:
+      tier: max
+      matrix_label: "Kimi K3.1 Pro (max)"
+      moa_irreversible_only: true
+
+  # Hy4 — Finance / Agentique (reasoning_effort=high), membre MoA 3 modèles
+  - model_name: role-architect-finance
+    litellm_params:
+      model: os.environ/LITELLM_ARCHITECT_FINANCE_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      reasoning_effort: high
+    model_info:
+      tier: max
+      provider_role: architect_finance_agentic
+      matrix_label: "Hy4 (finance/agentique)"
+      moa_irreversible_only: true
+
+  # MiMo-V2.6-Pro — QA visuelle, membre MoA 3 modèles
+  - model_name: role-architect-vision
+    litellm_params:
+      model: os.environ/LITELLM_VISION_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: max
+      provider_role: architect_visual_qa
+      matrix_label: "MiMo-V2.6-Pro (QA visuelle)"
+      moa_irreversible_only: true
+
+  # --- role-planner : DeepSeek 1017 -> escalade (2 A/R max) Kimi -> Sonnet ---
+  - model_name: role-planner
+    litellm_params:
+      model: os.environ/LITELLM_PLANNER_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: high
+      matrix_label: "DeepSeek 1017"
+      max_roundtrips_before_escalation: 2
+
+  - model_name: role-planner-cloud
+    litellm_params:
+      model: os.environ/LITELLM_PLANNER_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: high
+      matrix_label: "DeepSeek 1017 (Cloud)"
+
+  - model_name: role-planner-fallback
+    litellm_params:
+      model: os.environ/LITELLM_PLANNER_ULTIMATE_FALLBACK_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: max
+      matrix_label: "Claude Sonnet (secours ultime)"
+
+  # --- role-coder : GLM-5.3 [Essai] en revue croisée avec DeepSeek 1017 ------
+  - model_name: role-coder
+    litellm_params:
+      model: os.environ/LITELLM_CODER_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: high
+      trial: true
+      matrix_label: "GLM-5.3 [Période d'essai]"
+      cross_review_peer: role-planner
+
+  - model_name: role-coder-cloud
+    litellm_params:
+      model: os.environ/LITELLM_CODER_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: high
+      trial: true
+      matrix_label: "GLM-5.3 (Cloud)"
+
+  # --- role-vision : MiMo-V2.6-Pro -------------------------------------------
+  - model_name: role-vision
+    litellm_params:
+      model: os.environ/LITELLM_VISION_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: high
+      matrix_label: "MiMo-V2.6-Pro"
+
+  # --- role-fast & role-router (Cloud) : Qwen4-35B-A3B [Essai] <= 32K --------
+  - model_name: role-fast
+    litellm_params:
+      model: os.environ/LITELLM_FAST_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 32768
+    model_info:
+      tier: medium
+      trial: true
+      context_cap_tokens: 32768
+      matrix_label: "Qwen4-35B-A3B [Période d'essai]"
+
+  - model_name: role-fast-cloud
+    litellm_params:
+      model: os.environ/LITELLM_FAST_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 32768
+    model_info:
+      tier: medium
+      trial: true
+      context_cap_tokens: 32768
+      matrix_label: "Qwen4-35B-A3B (Cloud)"
+
+  - model_name: role-router
+    litellm_params:
+      model: os.environ/LITELLM_FAST_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 32768
+    model_info:
+      tier: medium
+      trial: true
+      context_cap_tokens: 32768
+      matrix_label: "Qwen4-35B-A3B (Router Cloud)"
+
+  - model_name: role-router-cloud
+    litellm_params:
+      model: os.environ/LITELLM_FAST_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 32768
+    model_info:
+      tier: medium
+      trial: true
+      context_cap_tokens: 32768
+      matrix_label: "Qwen4-35B-A3B (Router Cloud)"
+
+  # --- role-rag (Cloud synthèse long contexte) -------------------------------
+  - model_name: role-rag
+    litellm_params:
+      model: os.environ/LITELLM_RAG_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: medium
+      matrix_label: "OpenRouter Long Context (DeepSeek 1017 / Qwen4-35B-A3B)"
+
+  - model_name: role-rag-cloud
+    litellm_params:
+      model: os.environ/LITELLM_RAG_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: medium
+      matrix_label: "OpenRouter Long Context (Cloud)"
+
+litellm_settings:
+  drop_params: true
+  num_retries: 2
+  request_timeout: 120
+  success_callback:
+    - langfuse
+  failure_callback:
+    - langfuse
+  fallbacks:
+    - role-planner:
+        - role-architect
+        - role-planner-fallback
+    - role-coder:
+        - role-planner
+    - role-fast:
+        - role-fast-cloud
+        - role-planner
+    - role-router:
+        - role-router-cloud
+        - role-fast-cloud
+    - role-rag:
+        - role-rag-cloud
+        - role-planner
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

@@ -10,6 +10,7 @@ from benchmarks.extractor_benchmark_runner import (
     DEFAULT_MONETARY_TOLERANCE,
     ExtractionOutput,
     ExtractorBenchmarkRunner,
+    InvoiceExtractionValidationError,
     InvoiceSchemaAdapter,
     OCRCase,
     calculate_metrics,
@@ -17,7 +18,6 @@ from benchmarks.extractor_benchmark_runner import (
     load_ocr_dataset,
 )
 from schemas.invoice_schema import InvoiceSchema
-from services.extraction_manager import InvoiceExtractionValidationError
 
 
 def make_case(

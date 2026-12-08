@@ -1,30 +1,31 @@
-import os
 import json
-import requests
+import os
 import uuid
 from datetime import datetime
 from enum import Enum
-from pydantic import BaseModel
-from typing import Optional, Dict, Any, List
-from duckduckgo_search import DDGS
-from playwright.sync_api import sync_playwright
+from typing import Any, Dict, List, Optional
 
-# Qdrant & LlamaIndex
-from qdrant_client import QdrantClient
-from qdrant_client.models import PointStruct, VectorParams, Distance
-from llama_index.core import VectorStoreIndex
-from llama_index.vector_stores.qdrant import QdrantVectorStore
-from llama_index.core import Settings
+import requests
+from duckduckgo_search import DDGS
+from langfuse import observe
+from llama_index.core import Settings, VectorStoreIndex
 from llama_index.embeddings.ollama import OllamaEmbedding
 from llama_index.llms.ollama import Ollama
+from llama_index.vector_stores.qdrant import QdrantVectorStore
+from playwright.sync_api import sync_playwright
+from pydantic import BaseModel
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, PointStruct, VectorParams
 
-# Langfuse V4
-from langfuse import observe
-
-# Superviseur & Routeur de compétences (V8)
 from agents.teacher_student_agent import TeacherStudentAgent
+from model_router import (
+    LiteLLMRole,
+    resolve_litellm_api_key,
+    resolve_litellm_base_url,
+)
 from repositories.skills_repository import SkillsRepository
 from services.skill_router import SkillRouter
+
 
 class SearchMode(str, Enum):
     QUICK = "quick"
@@ -32,6 +33,7 @@ class SearchMode(str, Enum):
     TOR = "tor"
     DOCUMENT = "document"
     CONVERSATION = "conversation"
+
 
 class ResearchResponse(BaseModel):
     status: str
@@ -41,29 +43,39 @@ class ResearchResponse(BaseModel):
     sources: List[Dict[str, str]] = []
     metadata: Dict[str, Any] = {}
 
+
 class ResearchAgent:
-    def __init__(self):
-        print(">>> NOUVEL AGENT DE RECHERCHE V8 (MODEL-AGNOSTIC + SKILLROUTER) CHARGÉ <<<")
-        
-        # Principes de rôles V8
-        self.base_role = "BASE_MODEL"
-        self.model_name = os.getenv("BASE_MODEL", "qwen3.5:9b")
-        self.embed_model_name = os.getenv("EMBED_MODEL", "nomic-embed-text")
-        
-        self.ollama_url = "http://localhost:11434/api/generate"
-        
-        Settings.llm = Ollama(model=self.model_name, request_timeout=60.0)
-        Settings.embed_model = OllamaEmbedding(
-            model_name=self.embed_model_name, 
-            base_url="http://localhost:11434"
-        )
-        
+    def __init__(self, api_base: Optional[str] = None):
+        print(">>> NOUVEL AGENT DE RECHERCHE (LITELLM ROLE ALIASES + SKILLROUTER) CHARGÉ <<<")
+
+        self.base_role = LiteLLMRole.RAG.value
+        self.model_name = os.getenv("LITELLM_RAG_ROLE", LiteLLMRole.RAG.value)
+        self.embed_model_name = os.getenv("LITELLM_EMBED_ROLE", "role-embed")
+
+        self.litellm_base_url = (api_base or resolve_litellm_base_url()).rstrip("/")
+        self.chat_url = f"{self.litellm_base_url}/chat/completions"
+        self.embed_url = f"{self.litellm_base_url}/embeddings"
+
+        ollama_base = os.getenv("OLLAMA_API_BASE", "http://localhost:11434")
         try:
-            self.qdrant_client = QdrantClient(url="http://localhost:6333")
+            Settings.llm = Ollama(
+                model=self.model_name,
+                base_url=ollama_base,
+                request_timeout=60.0,
+            )
+            Settings.embed_model = OllamaEmbedding(
+                model_name=self.embed_model_name,
+                base_url=ollama_base,
+            )
+        except Exception as e:
+            print(f"[ResearchAgent] Avertissement configuration LlamaIndex : {e}")
+
+        try:
+            self.qdrant_client = QdrantClient(url=os.getenv("QDRANT_URL", "http://localhost:6333"))
             if not self.qdrant_client.collection_exists("research_cache"):
                 self.qdrant_client.create_collection(
                     collection_name="research_cache",
-                    vectors_config=VectorParams(size=768, distance=Distance.COSINE)
+                    vectors_config=VectorParams(size=768, distance=Distance.COSINE),
                 )
         except Exception as e:
             print(f"[ResearchAgent] Avertissement Qdrant : {e}")
@@ -77,15 +89,61 @@ class ResearchAgent:
             self.ts_agent = None
             self.doc_index = None
 
+    def _litellm_headers(self) -> Dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        api_key = resolve_litellm_api_key()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def _call_litellm_chat(
+        self,
+        prompt: str,
+        *,
+        model: Optional[str] = None,
+        json_mode: bool = False,
+        timeout: int = 120,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "model": model or self.model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        resp = requests.post(
+            self.chat_url,
+            headers=self._litellm_headers(),
+            json=payload,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
+
+    def _get_embedding(self, text: str) -> List[float]:
+        resp = requests.post(
+            self.embed_url,
+            headers=self._litellm_headers(),
+            json={"model": self.embed_model_name, "input": text},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        return data[0].get("embedding", []) if data else []
+
     def _rule_router(self, query: str) -> Optional[SearchMode]:
         q = query.lower().strip()
-        if ".onion" in q: return SearchMode.TOR
-        if q.startswith("http://") or q.startswith("https://"): return SearchMode.DOCUMENT
-        if len(q.split()) > 15: return SearchMode.DEEP
-            
+        if ".onion" in q:
+            return SearchMode.TOR
+        if q.startswith("http://") or q.startswith("https://"):
+            return SearchMode.DOCUMENT
+        if len(q.split()) > 15:
+            return SearchMode.DEEP
+
         mots_cles_deep = ["analyse", "comparatif", "synthèse", "rapport", "étude", "veille"]
-        if any(word in q for word in mots_cles_deep): return SearchMode.DEEP
-            
+        if any(word in q for word in mots_cles_deep):
+            return SearchMode.DEEP
+
         return None
 
     def _analyze_query(self, raw_query: str) -> dict:
@@ -104,29 +162,27 @@ Détermine la stratégie d'exécution et fournis une réponse UNIQUEMENT en JSON
 Format: {{"requires_search": true, "depth": "quick", "optimized_query": "mots clés"}}"""
 
         try:
-            response = requests.post(
-                self.ollama_url,
-                json={"model": self.model_name, "prompt": prompt, "stream": False, "format": "json"},
-                timeout=15
+            raw_response = self._call_litellm_chat(
+                prompt,
+                model=LiteLLMRole.ROUTER.value,
+                json_mode=True,
+                timeout=15,
             )
-            if response.status_code == 200:
-                raw_response = response.json().get("response", "{}")
-                clean_response = raw_response.replace("```json", "").replace("```", "").strip()
-                data = json.loads(clean_response)
-                
-                return {
-                    "requires_search": data.get("requires_search", True),
-                    "depth": SearchMode(data.get("depth", "quick")),
-                    "optimized_query": data.get("optimized_query", raw_query)
-                }
+            clean_response = raw_response.replace("```json", "").replace("```", "").strip()
+            data = json.loads(clean_response)
+
+            return {
+                "requires_search": data.get("requires_search", True),
+                "depth": SearchMode(data.get("depth", "quick")),
+                "optimized_query": data.get("optimized_query", raw_query),
+            }
         except Exception:
             pass
-        
+
         return {"requires_search": True, "depth": SearchMode.QUICK, "optimized_query": raw_query}
 
     @observe(name="ResearchAgent_Execution")
     def search_and_structure(self, query: str) -> dict:
-        # BRANCHEMENT V8 : Injection du Skill contextuel
         skill_context = ""
         if self.qdrant_client:
             try:
@@ -134,7 +190,7 @@ Format: {{"requires_search": true, "depth": "quick", "optimized_query": "mots cl
                 router = SkillRouter(skills_repo=skills_repo)
                 routing_res = router.retrieve_skill_for_task(task=query)
                 if routing_res:
-                    print(f"[ResearchAgent] 💡 Compétence mémorisée injectée pour le rôle [{self.base_role}] !")
+                    print(f"[ResearchAgent] Compétence mémorisée injectée pour le rôle [{self.base_role}] !")
                     skill_context = "\n" + routing_res + "\n"
             except Exception as e:
                 print(f"[ResearchAgent] Erreur consultation SkillRouter : {e}")
@@ -148,14 +204,18 @@ Format: {{"requires_search": true, "depth": "quick", "optimized_query": "mots cl
                 status="success", mode=SearchMode.CONVERSATION, result="Pas de recherche web."
             ).model_dump()
 
-        if depth == SearchMode.TOR: return self._strategy_tor(opt_query)
-        if depth == SearchMode.DEEP: return self._strategy_playwright(opt_query, skill_context)
-        if depth == SearchMode.DOCUMENT: return self._strategy_document(opt_query, skill_context)
+        if depth == SearchMode.TOR:
+            return self._strategy_tor(opt_query)
+        if depth == SearchMode.DEEP:
+            return self._strategy_playwright(opt_query, skill_context)
+        if depth == SearchMode.DOCUMENT:
+            return self._strategy_document(opt_query, skill_context)
 
         return self._strategy_ddgs(opt_query, skill_context)
 
     def _check_cache(self, query: str) -> Optional[str]:
-        if not self.qdrant_client: return None
+        if not self.qdrant_client:
+            return None
         query_hash = str(uuid.uuid5(uuid.NAMESPACE_DNS, query))
         try:
             points = self.qdrant_client.retrieve(collection_name="research_cache", ids=[query_hash])
@@ -167,17 +227,27 @@ Format: {{"requires_search": true, "depth": "quick", "optimized_query": "mots cl
         return None
 
     def _save_cache(self, query: str, mode: str, result: str):
-        if not self.qdrant_client: return
+        if not self.qdrant_client:
+            return
         query_hash = str(uuid.uuid5(uuid.NAMESPACE_DNS, query))
         try:
-            embed_vector = Settings.embed_model.get_text_embedding(query)
+            embed_vector = self._get_embedding(query)
+            if not embed_vector and Settings.embed_model is not None:
+                embed_vector = Settings.embed_model.get_text_embedding(query)
             self.qdrant_client.upsert(
                 collection_name="research_cache",
-                points=[PointStruct(
-                    id=query_hash,
-                    vector=embed_vector,
-                    payload={"query": query, "mode": mode, "result": result, "created_at": datetime.now().isoformat()}
-                )]
+                points=[
+                    PointStruct(
+                        id=query_hash,
+                        vector=embed_vector,
+                        payload={
+                            "query": query,
+                            "mode": mode,
+                            "result": result,
+                            "created_at": datetime.now().isoformat(),
+                        },
+                    )
+                ],
             )
         except Exception as e:
             print(f"[ResearchAgent] Échec de sauvegarde cache : {e}")
@@ -190,19 +260,29 @@ Format: {{"requires_search": true, "depth": "quick", "optimized_query": "mots cl
             for r in list(ddgs.text(optimized_query, region="fr-fr", max_results=4)):
                 sources.append({"title": r.get("title", ""), "url": r.get("href", ""), "snippet": r.get("body", "")})
 
-            result_text = f"{skill_context}Données web (Quick):\n" + "\n".join([f"- {s['title']}: {s['snippet']}" for s in sources])
-            
+            result_text = f"{skill_context}Données web (Quick):\n" + "\n".join(
+                [f"- {s['title']}: {s['snippet']}" for s in sources]
+            )
+
             if getattr(self, "ts_agent", None):
                 self.ts_agent.handle_task_result(workflow="research_quick", task=optimized_query, base_success=True)
 
             return ResearchResponse(
-                status="success", mode=SearchMode.QUICK, result=result_text, sources=sources,
-                metadata={"cache_hit": False, "llm_used": False}
+                status="success",
+                mode=SearchMode.QUICK,
+                result=result_text,
+                sources=sources,
+                metadata={"cache_hit": False, "llm_used": False},
             ).model_dump()
 
         except Exception as e:
             if getattr(self, "ts_agent", None):
-                self.ts_agent.handle_task_result(workflow="research_quick", task=optimized_query, base_success=False, error_context=str(e))
+                self.ts_agent.handle_task_result(
+                    workflow="research_quick",
+                    task=optimized_query,
+                    base_success=False,
+                    error_context=str(e),
+                )
             return ResearchResponse(status="error", mode=SearchMode.QUICK, result=str(e)).model_dump()
 
     @observe(name="Strategy_Deep_Playwright")
@@ -210,15 +290,18 @@ Format: {{"requires_search": true, "depth": "quick", "optimized_query": "mots cl
         cached = self._check_cache(optimized_query)
         if cached:
             return ResearchResponse(
-                status="success", mode=SearchMode.DEEP, result=skill_context + cached,
-                metadata={"cache_hit": True, "pages_scraped": 0, "llm_used": False}
+                status="success",
+                mode=SearchMode.DEEP,
+                result=skill_context + cached,
+                metadata={"cache_hit": True, "pages_scraped": 0, "llm_used": False},
             ).model_dump()
 
         urls_to_scrape = []
         try:
             ddgs = DDGS()
             urls_to_scrape = [r.get("href") for r in list(ddgs.text(optimized_query, region="fr-fr", max_results=3))]
-        except Exception: pass
+        except Exception:
+            pass
 
         scraped_texts = []
         try:
@@ -229,71 +312,93 @@ Format: {{"requires_search": true, "depth": "quick", "optimized_query": "mots cl
                     try:
                         page = ctx.new_page()
                         page.goto(url, timeout=15000, wait_until="domcontentloaded")
-                        scraped_texts.append(f"Source {url}: " + " ".join(page.inner_text("body").split())[:3000])
+                        scraped_texts.append(
+                            f"Source {url}: " + " ".join(page.inner_text("body").split())[:3000]
+                        )
                         page.close()
-                    except Exception: pass
+                    except Exception:
+                        pass
                 browser.close()
-        except Exception: pass
+        except Exception:
+            pass
 
         context_str = "\n".join(scraped_texts)
         prompt = f"{skill_context}Rédige une synthèse approfondie sur '{optimized_query}' via ces sources:\n{context_str}"
-        
+
         try:
-            resp = requests.post(self.ollama_url, json={"model": self.model_name, "prompt": prompt, "stream": False}, timeout=300)
-            if resp.status_code != 200:
-                raise ValueError("Erreur API LLM (Ollama).")
-                
-            final_analysis = resp.json().get("response", "Erreur LLM.")
+            final_analysis = self._call_litellm_chat(prompt, timeout=300)
             self._save_cache(optimized_query, "deep", final_analysis)
-            
+
             if getattr(self, "ts_agent", None):
                 self.ts_agent.handle_task_result(workflow="research_deep", task=optimized_query, base_success=True)
 
             return ResearchResponse(
-                status="success", mode=SearchMode.DEEP, result=final_analysis,
-                metadata={"cache_hit": False, "pages_scraped": len(scraped_texts), "llm_used": True, "model": self.model_name}
+                status="success",
+                mode=SearchMode.DEEP,
+                result=final_analysis,
+                metadata={
+                    "cache_hit": False,
+                    "pages_scraped": len(scraped_texts),
+                    "llm_used": True,
+                    "model": self.model_name,
+                },
             ).model_dump()
 
         except Exception as e:
             if getattr(self, "ts_agent", None):
-                self.ts_agent.handle_task_result(workflow="research_deep", task=optimized_query, base_success=False, error_context=str(e))
+                self.ts_agent.handle_task_result(
+                    workflow="research_deep",
+                    task=optimized_query,
+                    base_success=False,
+                    error_context=str(e),
+                )
             return ResearchResponse(status="error", mode=SearchMode.DEEP, result=str(e)).model_dump()
 
     @observe(name="Strategy_Document_Qdrant")
     def _strategy_document(self, query: str, skill_context: str = "") -> dict:
         if not getattr(self, "doc_index", None):
-            return ResearchResponse(status="error", mode=SearchMode.DOCUMENT, result="Qdrant hors ligne ou index non initialisé.").model_dump()
+            return ResearchResponse(
+                status="error",
+                mode=SearchMode.DOCUMENT,
+                result="Qdrant hors ligne ou index non initialisé.",
+            ).model_dump()
 
         try:
             retriever = self.doc_index.as_retriever(similarity_top_k=5)
             nodes = retriever.retrieve(query)
             context = "\n\n".join([n.text for n in nodes])
-            
-            prompt = f"{skill_context}Question : {query}\n\nContexte extrait des documents :\n{context}\n\nRéponds uniquement à partir de ce contexte."
-            
-            resp = requests.post(
-                self.ollama_url, 
-                json={"model": self.model_name, "prompt": prompt, "stream": False},
-                timeout=300
+
+            prompt = (
+                f"{skill_context}Question : {query}\n\n"
+                f"Contexte extrait des documents :\n{context}\n\n"
+                "Réponds uniquement à partir de ce contexte."
             )
-            
-            if resp.status_code != 200:
-                raise ValueError("Erreur LLM Document.")
-                
-            answer = resp.json().get("response", "")
+
+            answer = self._call_litellm_chat(prompt, timeout=300)
 
             if getattr(self, "ts_agent", None):
                 self.ts_agent.handle_task_result(workflow="research_document", task=query, base_success=True)
 
             return ResearchResponse(
-                status="success", mode=SearchMode.DOCUMENT, result=answer,
-                metadata={"cache_hit": False, "nodes_retrieved": len(nodes), "llm_used": True}
+                status="success",
+                mode=SearchMode.DOCUMENT,
+                result=answer,
+                metadata={"cache_hit": False, "nodes_retrieved": len(nodes), "llm_used": True},
             ).model_dump()
 
         except Exception as e:
             if getattr(self, "ts_agent", None):
-                self.ts_agent.handle_task_result(workflow="research_document", task=query, base_success=False, error_context=str(e))
+                self.ts_agent.handle_task_result(
+                    workflow="research_document",
+                    task=query,
+                    base_success=False,
+                    error_context=str(e),
+                )
             return ResearchResponse(status="error", mode=SearchMode.DOCUMENT, result=str(e)).model_dump()
 
     def _strategy_tor(self, query: str) -> dict:
-        return ResearchResponse(status="success", mode=SearchMode.TOR, result="[TOR SOCKS5 non configuré]").model_dump()
+        return ResearchResponse(
+            status="success",
+            mode=SearchMode.TOR,
+            result="[TOR SOCKS5 non configuré]",
+        ).model_dump()

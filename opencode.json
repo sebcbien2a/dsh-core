@@ -1,6 +1,25 @@
-﻿{
+{
   "$schema": "https://opencode.ai/config.json",
-  "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+  "model": "litellm/role-coder",
+  "provider": {
+    "litellm": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "DSH-Core LiteLLM Proxy",
+      "options": {
+        "baseURL": "http://localhost:4000/v1",
+        "apiKey": "{env:LITELLM_MASTER_KEY}"
+      },
+      "models": {
+        "role-router": { "name": "DSH Role Router" },
+        "role-fast": { "name": "DSH Role Fast" },
+        "role-rag": { "name": "DSH Role RAG" },
+        "role-coder": { "name": "DSH Role Coder" },
+        "role-planner": { "name": "DSH Role Planner" },
+        "role-architect": { "name": "DSH Role Architect" },
+        "role-vision": { "name": "DSH Role Vision" }
+      }
+    }
+  },
   "mcp": {
     "dsh-memory-4d": {
       "type": "local",

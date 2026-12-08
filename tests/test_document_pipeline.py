@@ -29,7 +29,6 @@ from services.cloud_vision_extractor import budget_max
 from services.document_router import reset_route_cache
 from services.invoice_producer_protocol import PdfInvoiceProducer
 from services.template_skill_store import TemplateSkillStore
-from scripts.run_batch_audit import DEFAULT_RULES_DIR, run_batch_audit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -331,45 +330,6 @@ def test_set_default_engine_and_document_count_budget(monkeypatch):
     pipeline.reset_perception_cache()
 
 
-def _audit_corpus(tmp_path: Path) -> Path:
-    corpus = tmp_path / "corpus"
-    corpus.mkdir()
-    _invoice_pdf(corpus)
-    return corpus
-
-
-def test_batch_audit_summary_contains_perception_metrics(tmp_path):
-    result = run_batch_audit(
-        _audit_corpus(tmp_path),
-        rules_dir=DEFAULT_RULES_DIR,
-        output_dir=tmp_path / "audit",
-        document_pipeline=True,
-        vision="none",
-    )
-
-    perception = result.summary["perception"]
-    assert perception["enabled"] is True
-    assert perception["profiles"].get("native_pdf", 0) >= 1
-    assert perception["routes"].get("native_text", 0) >= 1
-    assert perception["failures"] == 0
-    assert result.records[0]["perception"]["route"] == "native_text"
-
-
-def test_batch_audit_report_contains_perception_section(tmp_path):
-    result = run_batch_audit(
-        _audit_corpus(tmp_path),
-        rules_dir=DEFAULT_RULES_DIR,
-        output_dir=tmp_path / "audit",
-        document_pipeline=True,
-        vision="none",
-    )
-
-    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
-    assert "## Perception documentaire" in report
-    assert "### Profils" in report
-    assert "### Routes" in report
-
-
 def _rich_pdf(tmp_path: Path) -> Path:
     document = pymupdf.open()
     page = document.new_page(width=595, height=842)
@@ -424,45 +384,6 @@ def test_crisol_perception_and_structure_use_template_without_llm(tmp_path):
     assert result["source"] == "template_skill"
     assert result["fields"]["numero_facture"] == "AB/53"
     assert result["fields"]["ttc"] == "-83,43"
-
-
-def test_batch_audit_writes_signed_baseline(tmp_path):
-    corpus = _audit_corpus(tmp_path)
-    baseline_path = tmp_path / "baseline.json"
-
-    result = run_batch_audit(
-        corpus,
-        rules_dir=DEFAULT_RULES_DIR,
-        output_dir=tmp_path / "audit",
-        document_pipeline=True,
-        vision="none",
-        baseline_out=baseline_path,
-        tests_passed=1321,
-    )
-
-    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
-    contract_path = REPO_ROOT / "docs" / "DOCUMENT_PERCEPTION_CONTRACT.md"
-    contract_sha = hashlib.sha256(contract_path.read_bytes()).hexdigest()
-    unsigned = {
-        key: value
-        for key, value in payload.items()
-        if key not in {"signed_at", "signature"}
-    }
-    unsigned_sha = hashlib.sha256(
-        json.dumps(
-            unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode("utf-8")
-    ).hexdigest()
-
-    assert payload["contract_version"] == "1.0.1"
-    assert payload["contract_sha256"] == contract_sha
-    assert payload["signature"] == unsigned_sha
-    assert payload["run_id"] == result.run_id
-    assert payload["tests_passed"] == 1321
-    assert set(payload["timing"]) == {"off_ms", "on_ms", "ratio"}
-    assert "## Baseline" in (result.run_dir / "report.md").read_text(
-        encoding="utf-8"
-    )
 
 
 def test_fast_path_and_full_path_produce_same_perception(tmp_path, monkeypatch):

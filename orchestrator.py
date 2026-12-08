@@ -8,6 +8,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, TypedDict
 from langgraph.graph import StateGraph, END
+from model_router import (
+    LiteLLMRole,
+    resolve_litellm_alias,
+    resolve_litellm_api_key,
+    resolve_litellm_base_url,
+)
 
 OBSIDIAN_VAULT_ROOT = Path(os.getenv("OBSIDIAN_VAULT_ROOT", r"A:\obsidian"))
 AGENT_OS_DIR = OBSIDIAN_VAULT_ROOT / "08_AgentOS"
@@ -55,13 +61,15 @@ def match_business_skill(task: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def call_openrouter_or_local(model: str, system_prompt: str, user_prompt: str) -> str:
-    """Appelle OpenRouter (si OPENROUTER_API_KEY est présent et invoke_live_llm=True)."""
-    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+def call_litellm(model_alias: str, system_prompt: str, user_prompt: str) -> str:
+    """Appelle la passerelle LiteLLM GitOps (LITELLM_API_BASE, défaut :4000/v1)."""
+    api_key = resolve_litellm_api_key()
     if not api_key:
-        return "[MODE_HORS_LIGNE : OPENROUTER_API_KEY non renseignée]"
+        return "[MODE_HORS_LIGNE : LITELLM_MASTER_KEY / OPENROUTER_API_KEY non renseignée]"
+    api_base = resolve_litellm_base_url()
+    role_model = resolve_litellm_alias(model_alias)
     payload = json.dumps({
-        "model": model,
+        "model": role_model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -69,7 +77,7 @@ def call_openrouter_or_local(model: str, system_prompt: str, user_prompt: str) -
         "temperature": 0.2,
     }).encode("utf-8")
     req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
+        f"{api_base}/chat/completions",
         data=payload,
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -82,11 +90,15 @@ def call_openrouter_or_local(model: str, system_prompt: str, user_prompt: str) -
             body = json.loads(resp.read().decode("utf-8"))
             return body["choices"][0]["message"]["content"]
     except Exception as exc:
-        return f"[ERREUR_API_OPENROUTER : {exc}]"
+        return f"[ERREUR_API_LITELLM : {exc}]"
+
+
+# Alias de compatibilité ascendante
+call_openrouter_or_local = call_litellm
 
 
 def node_hermes_loop1(state: TripleAgentState) -> dict:
-    """Boucle 1 — HERMES (MiMo / Hyd4) : Triage, détection des 5 Skills et cadrage Obsidian."""
+    """Boucle 1 — HERMES (role-router) : Triage, détection des 5 Skills et cadrage Obsidian."""
     task = state.get("task", "")
     task_lower = task.lower()
     skill = match_business_skill(task)
@@ -95,7 +107,8 @@ def node_hermes_loop1(state: TripleAgentState) -> dict:
     is_code_change = any(k in task_lower for k in ("code", "patch", "fix", "debug", "refactor", "test", "script"))
 
     skill_tag = f" | Skill={skill['skill_id']} ({skill['telegram_channel']})" if skill else ""
-    plan = f"[HERMES MiMo/Hyd4] Cible={target_repo}{skill_tag} | Vault={OBSIDIAN_VAULT_ROOT}"
+    router_alias = resolve_litellm_alias(LiteLLMRole.ROUTER)
+    plan = f"[HERMES {router_alias}] Cible={target_repo}{skill_tag} | Vault={OBSIDIAN_VAULT_ROOT}"
 
     return {
         "target_repo": target_repo,
@@ -107,18 +120,18 @@ def node_hermes_loop1(state: TripleAgentState) -> dict:
 
 
 def node_dsh_loop2_architect(state: TripleAgentState) -> dict:
-    """Boucle 2 — DSH (DeepSeek V4.1 Flash 1017 via OpenRouter) : Contrôle et ciblage Code_Maps."""
+    """Boucle 2 — DSH (role-planner / role-architect via LiteLLM) : Contrôle et ciblage Code_Maps."""
     repo = state.get("target_repo", r"A:\dsh-core")
     code_map = (
         AGENT_OS_DIR / "Code_Maps" / "CODE_MAP_APD_COMPTA.md"
         if "apd-compta" in repo
         else AGENT_OS_DIR / "Code_Maps" / "CODE_MAP_DSH_CORE_INFRA.md"
     )
-    spec = f"[DSH DeepSeek-1017] Spec chirurgicale préparée avec {code_map.name}"
+    planner_alias = resolve_litellm_alias(LiteLLMRole.PLANNER)
+    spec = f"[DSH {planner_alias}] Spec chirurgicale préparée avec {code_map.name}"
     if state.get("invoke_live_llm"):
-        model = os.getenv("DSH_LOOP2_MODEL", "deepseek/deepseek-chat")
-        llm_reply = call_openrouter_or_local(
-            model,
+        llm_reply = call_litellm(
+            planner_alias,
             "Tu es DSH (Boucle 2), architecte concis.",
             f"Tâche : {state.get('task', '')} sur {repo}",
         )
@@ -130,7 +143,7 @@ def node_dsh_loop2_architect(state: TripleAgentState) -> dict:
 
 
 def node_opencode_executor(state: TripleAgentState) -> dict:
-    """Exécutant — OPENCODE (OpenRouter, sans Codex) : Application du patch et pytest."""
+    """Exécutant — OPENCODE (role-coder via LiteLLM) : Application du patch et pytest."""
     return {
         "opencode_patch_status": "OPENCODE_READY",
         "result": (

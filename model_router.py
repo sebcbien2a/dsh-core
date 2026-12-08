@@ -28,6 +28,77 @@ class ExecutionMode(str, Enum):
 class Provider(str, Enum):
     OLLAMA = "ollama"
     OPENROUTER = "openrouter"
+    LITELLM = "litellm"
+
+
+class LiteLLMRole(str, Enum):
+    """Canonical 7 role aliases served by the LiteLLM GitOps proxy (:4000)."""
+
+    ROUTER = "role-router"
+    FAST = "role-fast"
+    RAG = "role-rag"
+    CODER = "role-coder"
+    PLANNER = "role-planner"
+    ARCHITECT = "role-architect"
+    VISION = "role-vision"
+
+
+LITELLM_ROLE_ALIASES: tuple[str, ...] = tuple(role.value for role in LiteLLMRole)
+DEFAULT_LITELLM_API_BASE = "http://localhost:4000/v1"
+LITELLM_API_BASE_ENV = "LITELLM_API_BASE"
+LITELLM_API_KEY_ENV = "LITELLM_MASTER_KEY"
+
+MODEL_ROLE_TO_LITELLM_ALIAS: Mapping[ModelRole, str] = {
+    ModelRole.FAST: LiteLLMRole.FAST.value,
+    ModelRole.BASE: LiteLLMRole.FAST.value,
+    ModelRole.VISION: LiteLLMRole.VISION.value,
+    ModelRole.EXTRACTION: LiteLLMRole.FAST.value,
+    ModelRole.EMBEDDING: "role-embed",
+    ModelRole.PREPARATION: LiteLLMRole.RAG.value,
+    ModelRole.EXPERT: LiteLLMRole.ARCHITECT.value,
+    ModelRole.CODING: LiteLLMRole.CODER.value,
+    ModelRole.REVIEW: LiteLLMRole.PLANNER.value,
+}
+
+
+def resolve_litellm_base_url(
+    environ: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Return the LiteLLM OpenAI-compatible base URL (default :4000/v1)."""
+    env = _environment(environ)
+    raw = env.get(LITELLM_API_BASE_ENV, "").strip()
+    return (raw or DEFAULT_LITELLM_API_BASE).rstrip("/")
+
+
+def resolve_litellm_api_key(
+    environ: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Return the LiteLLM proxy bearer key without exposing secrets in errors."""
+    env = _environment(environ)
+    for var in (LITELLM_API_KEY_ENV, "LITELLM_API_KEY", "OPENROUTER_API_KEY"):
+        val = env.get(var, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def resolve_litellm_alias(
+    role: Union[LiteLLMRole, ModelRole, str],
+) -> str:
+    """Normalize any LiteLLM alias or legacy ModelRole to its ``role-*`` alias."""
+    if isinstance(role, LiteLLMRole):
+        return role.value
+    if isinstance(role, ModelRole):
+        return MODEL_ROLE_TO_LITELLM_ALIAS[role]
+    cleaned = str(role).strip().lower()
+    if cleaned in LITELLM_ROLE_ALIASES or cleaned in {"role-embed", "role-rerank", "role-coder-local"}:
+        return cleaned
+    try:
+        return MODEL_ROLE_TO_LITELLM_ALIAS[ModelRole(cleaned)]
+    except ValueError:
+        raise ValueError(
+            f"Unknown LiteLLM role alias {role!r}; expected one of {LITELLM_ROLE_ALIASES}"
+        ) from None
 
 
 @dataclass(frozen=True)

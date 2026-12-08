@@ -1,15 +1,25 @@
-﻿"""dsh_harness.py — Harnais Triple Agent en Double Boucle (Hermes / DSH 1017 / OpenCode)."""
+﻿"""dsh_harness.py — Harnais Triple Agent en Double Boucle (LiteLLM GitOps role-*)."""
 
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from model_router import (
+    LiteLLMRole,
+    resolve_litellm_alias,
+    resolve_litellm_base_url,
+)
 from orchestrator import dsh_graph
 
 load_dotenv()
 
-HERMES_MODELS = os.getenv("HERMES_LOOP1_MODELS", "MiMo,Hyd4")
-DSH_MODEL = os.getenv("DSH_LOOP2_MODEL", "deepseek/deepseek-v4.1-flash-1017")
-OPENCODE_RUNNER = os.getenv("OPENCODE_RUNNER", "opencode run --provider openrouter")
+LITELLM_API_BASE = resolve_litellm_base_url()
+HERMES_ROLE = resolve_litellm_alias(LiteLLMRole.ROUTER)
+DSH_PLANNER_ROLE = resolve_litellm_alias(LiteLLMRole.PLANNER)
+CODER_ROLE = resolve_litellm_alias(LiteLLMRole.CODER)
+ARCHITECT_ROLE = resolve_litellm_alias(LiteLLMRole.ARCHITECT)
+OPENCODE_RUNNER = os.getenv(
+    "OPENCODE_RUNNER", f"opencode run --model litellm/{CODER_ROLE}"
+)
 OBSIDIAN_VAULT = Path(os.getenv("OBSIDIAN_VAULT_ROOT", r"A:\obsidian"))
 
 

@@ -25,7 +25,11 @@ from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 from pydantic import ValidationError
 
 from schemas.invoice_schema import InvoiceSchema
-from services.hotel_expense_parser import parse_hotel_evening_stage
+
+try:
+    from services.hotel_expense_parser import parse_hotel_evening_stage
+except ImportError:  # decoupled from apd-compta
+    parse_hotel_evening_stage = None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -405,7 +409,11 @@ def build_invoice_payload(
     issue_date = _extract_date(flat)
     number_match = _INVOICE_NUMBER_RE.search(flat)
     address = next((line for line in lines if _ADDRESS_RE.match(line)), None)
-    hotel_breakdown = parse_hotel_evening_stage(text)
+    hotel_breakdown = (
+        parse_hotel_evening_stage(text)
+        if parse_hotel_evening_stage is not None
+        else None
+    )
 
     metadata: dict[str, Any] = {
         "source_file": source_name,

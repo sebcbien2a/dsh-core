@@ -1,0 +1,100 @@
+# =============================================================================
+# DSH-Core — LiteLLM Overlay : ROG Flow (DSH_MACHINE_PROFILE=rog_flow)
+# Contrainte stricte : <= 6 Go VRAM sur RTX 4070 8 Go.
+# INTERDIT sur ROG Flow : Nemotron 30B (trop lourd en VRAM).
+# role-planner, role-architect et role-vision héritent de litellm_cloud_common.yaml.
+# =============================================================================
+
+overlay_metadata:
+  machine_profile: rog_flow
+  gpu: "RTX 4070 8GB"
+  vram_budget_gb: 6
+  forbidden_local_patterns:
+    - "nemotron*30b*"
+    - "*nemotron-3.5-lightning*"
+
+model_list:
+  # --- role-router / role-fast : local Ollama <= 6 Go (Inkling Mini / Qwen 4.0 4B-8B [Essai])
+  - model_name: role-router
+    litellm_params:
+      model: os.environ/LITELLM_ROG_ROUTER_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+      max_tokens: 8192
+    model_info:
+      tier: local_light
+      trial: true
+      max_vram_gb: 6
+      matrix_label: "Ollama <= 6 Go (Inkling Mini / Qwen 4.0 4B-8B [Essai])"
+      cloud_fallback: role-router-cloud
+
+  - model_name: role-fast
+    litellm_params:
+      model: os.environ/LITELLM_ROG_FAST_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+      max_tokens: 8192
+    model_info:
+      tier: local_light
+      trial: true
+      max_vram_gb: 6
+      matrix_label: "Ollama <= 6 Go (Inkling Mini / Qwen 4.0 4B-8B [Essai])"
+      cloud_fallback: role-fast-cloud
+
+  # --- role-coder-local : micro-édits locaux <= 6 Go (Inkling Mini [Essai]) ---
+  # Note : role-coder principal reste sur Cloud (GLM-5.3 / DeepSeek 1017) pour les gros diffs.
+  - model_name: role-coder-local
+    litellm_params:
+      model: os.environ/LITELLM_ROG_CODER_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+      max_tokens: 8192
+    model_info:
+      tier: local_light
+      trial: true
+      max_vram_gb: 6
+      matrix_label: "Inkling Mini [Essai] (micro-édits)"
+      cloud_escalation: role-coder
+
+  # --- role-rag : BGE-M3 + Reranker locaux + synthèse Cloud léger -------------
+  - model_name: role-embed
+    litellm_params:
+      model: os.environ/LITELLM_EMBED_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+    model_info:
+      tier: local_light
+      max_vram_gb: 2
+      matrix_label: "BGE-M3 local"
+
+  - model_name: role-rerank
+    litellm_params:
+      model: os.environ/LITELLM_RERANK_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+    model_info:
+      tier: local_light
+      max_vram_gb: 2
+      matrix_label: "Reranker local"
+
+  - model_name: role-rag
+    litellm_params:
+      model: os.environ/LITELLM_RAG_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 32768
+    model_info:
+      tier: medium
+      matrix_label: "BGE-M3/Reranker locaux + synthèse Cloud léger (sans Nemotron 30B)"
+
+litellm_settings:
+  fallbacks:
+    - role-router:
+        - role-router-cloud
+    - role-fast:
+        - role-fast-cloud
+    - role-coder-local:
+        - role-coder
+    - role-coder:
+        - role-planner
+    - role-planner:
+        - role-architect
+        - role-planner-fallback
+    - role-rag:
+        - role-rag-cloud
+        - role-planner

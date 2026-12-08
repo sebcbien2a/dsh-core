@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
@@ -21,7 +21,14 @@ from services.persistence_manager import (
     QdrantVectorStore,
     deterministic_embedding,
 )
-from services.tva_zero_rule_evaluator import RuleDecision
+@dataclass(frozen=True)
+class RuleDecision:
+    status: str
+    reason: str
+    rule_id: str | None = None
+    rule_version: str | None = None
+    vat_regime: str | None = None
+    include_in_vat_balance: bool | None = None
 
 SOURCE_SHA = "a" * 64
 

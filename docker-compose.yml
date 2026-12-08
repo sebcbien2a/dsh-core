@@ -64,6 +64,26 @@ services:
       - A:\dsh-core\qdrant_storage:/qdrant/storage
     restart: unless-stopped
 
+  # LITELLM PROXY (Passerelle GitOps unique pour les 7 alias role-*)
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: dsh-litellm
+    ports:
+      - "4000:4000"
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    env_file:
+      - .env
+    environment:
+      - OLLAMA_API_BASE=http://host.docker.internal:11434
+      - LANGFUSE_HOST=http://langfuse:3000
+    volumes:
+      - A:\dsh-core\config\litellm\.generated_config.yaml:/app/config.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - langfuse
+    restart: unless-stopped
+
   # OPEN WEBUI (Interface alternative)
   open-webui:
     image: ghcr.io/open-webui/open-webui:main
@@ -72,6 +92,8 @@ services:
       - "3000:8080"
     environment:
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - OPENAI_API_BASE_URL=http://litellm:4000/v1
+      - OPENAI_API_KEY=${LITELLM_MASTER_KEY:-sk-dsh-litellm-local}
     volumes:
       - A:\dsh-core\open-webui_data:/app/backend/data
     restart: unless-stopped

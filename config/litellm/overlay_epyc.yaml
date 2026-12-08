@@ -1,0 +1,120 @@
+# =============================================================================
+# DSH-Core — LiteLLM Overlay : Station EPYC Souveraine (DSH_MACHINE_PROFILE=epyc)
+# Matériel : 48 Go VRAM + 256 Go RAM.
+# Stratégie zéro-swap : DeepSeek-1017-Maya résident (44 Go VRAM) réutilisé sur
+# role-planner, role-coder, role-router et role-fast.
+# role-architect et role-vision héritent de litellm_cloud_common.yaml.
+# =============================================================================
+
+overlay_metadata:
+  machine_profile: epyc
+  vram_budget_gb: 48
+  ram_gb: 256
+  zero_swap_resident_model: "DeepSeek-1017-Maya"
+
+model_list:
+  # --- role-planner : local Maya 44 Go VRAM (DeepSeek-1017-Maya / HY4 100B) ---
+  - model_name: role-planner
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_PLANNER_LOCAL_MODEL
+      api_base: os.environ/EPYC_LOCAL_API_BASE
+    model_info:
+      tier: local_sovereign
+      max_vram_gb: 44
+      matrix_label: "DeepSeek-1017-Maya / HY4 100B (local 44 Go VRAM)"
+      cloud_fallback: role-planner-cloud
+
+  # --- role-coder : local Maya 44 Go VRAM + tuile UI GLM-5.3-Flash ------------
+  - model_name: role-coder
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_CODER_LOCAL_MODEL
+      api_base: os.environ/EPYC_LOCAL_API_BASE
+    model_info:
+      tier: local_sovereign
+      max_vram_gb: 44
+      matrix_label: "DeepSeek-1017-Maya (local 44 Go VRAM)"
+      cloud_fallback: role-coder-cloud
+
+  - model_name: role-coder-ui
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_CODER_UI_LOCAL_MODEL
+      api_base: os.environ/EPYC_LOCAL_API_BASE
+    model_info:
+      tier: local_sovereign
+      matrix_label: "GLM-5.3-Flash UI (local)"
+
+  # --- role-router & role-fast : réutilisation DeepSeek 1017 résident (zéro swap)
+  - model_name: role-router
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_PLANNER_LOCAL_MODEL
+      api_base: os.environ/EPYC_LOCAL_API_BASE
+    model_info:
+      tier: local_sovereign
+      zero_swap: true
+      matrix_label: "DeepSeek 1017 résident (zéro swap)"
+
+  - model_name: role-fast
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_PLANNER_LOCAL_MODEL
+      api_base: os.environ/EPYC_LOCAL_API_BASE
+    model_info:
+      tier: local_sovereign
+      zero_swap: true
+      matrix_label: "DeepSeek 1017 résident (zéro swap)"
+
+  # Tuile locale hors DeepSeek : Qwen4-35B-A3B & Nemotron 3.5 Lightning 30B [Essai]
+  - model_name: role-fast-tile
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_FAST_TILE_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+    model_info:
+      tier: local_tile
+      matrix_label: "Qwen4-35B-A3B (tuile locale hors DeepSeek)"
+
+  # --- role-rag : BGE-M3 + Reranker GPU 0 + Nemotron 3.5 Lightning [Essai] ----
+  - model_name: role-embed
+    litellm_params:
+      model: os.environ/LITELLM_EMBED_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+    model_info:
+      tier: local_sovereign
+      gpu_slot: 0
+      matrix_label: "BGE-M3 (GPU 0)"
+
+  - model_name: role-rerank
+    litellm_params:
+      model: os.environ/LITELLM_RERANK_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+    model_info:
+      tier: local_sovereign
+      gpu_slot: 0
+      matrix_label: "Reranker (GPU 0)"
+
+  - model_name: role-rag
+    litellm_params:
+      model: os.environ/LITELLM_EPYC_RAG_LOCAL_MODEL
+      api_base: os.environ/OLLAMA_API_BASE
+    model_info:
+      tier: local_sovereign
+      trial: true
+      matrix_label: "Nemotron 3.5 Lightning 30B [Essai] + BGE-M3/Reranker GPU 0"
+      cloud_fallback: role-rag-cloud
+
+litellm_settings:
+  fallbacks:
+    - role-planner:
+        - role-planner-cloud
+        - role-architect
+        - role-planner-fallback
+    - role-coder:
+        - role-coder-cloud
+        - role-planner-cloud
+    - role-router:
+        - role-fast-tile
+        - role-router-cloud
+    - role-fast:
+        - role-fast-tile
+        - role-fast-cloud
+    - role-rag:
+        - role-rag-cloud
+        - role-planner-cloud

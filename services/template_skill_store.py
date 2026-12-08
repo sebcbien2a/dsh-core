@@ -13,6 +13,7 @@ import os
 import re
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -21,8 +22,32 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from schemas.document_perception import BBox, Block, DocumentPerception
-from schemas.supplier_identity_schema import SupplierLayoutRule
-from services.supplier_repository import SupplierRepository
+try:
+    from schemas.supplier_identity_schema import SupplierLayoutRule
+except ImportError:  # decoupled from apd-compta
+
+    @dataclass(frozen=True)
+    class SupplierLayoutRule:  # type: ignore[no-redef]
+        supplier_id: UUID
+        field_key: str
+        anchor_text: str
+        relative_position: str = "right"
+        confidence: float = 0.0
+        version: int = 1
+        active: bool = False
+        human_confirmed: bool = False
+
+
+try:
+    from services.supplier_repository import SupplierRepository
+except ImportError:  # decoupled from apd-compta
+
+    class SupplierRepository:  # type: ignore[no-redef]
+        def find_by_id(self, supplier_id: str) -> dict[str, Any] | None:
+            return None
+
+        def find_all(self) -> list[dict[str, Any]]:
+            return []
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SKILLS_ROOT = REPO_ROOT / "workspace" / "skills"

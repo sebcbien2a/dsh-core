@@ -1,0 +1,196 @@
+"""GitOps LiteLLM configuration merger (base Cloud + machine overlay).
+
+Usage::
+
+    python config/litellm/build_litellm_config.py --profile rog_flow
+    python config/litellm/build_litellm_config.py --profile epyc
+
+Merges ``litellm_cloud_common.yaml`` with ``overlay_<profile>.yaml`` into
+``config/litellm/.generated_config.yaml`` (gitignored, mounted by Docker
+LiteLLM on port 4000) and enforces the DRH IA Matrix invariants:
+
+- All 7 mandatory role aliases are present:
+  ``role-router``, ``role-fast``, ``role-rag``, ``role-coder``,
+  ``role-planner``, ``role-architect``, ``role-vision``.
+- On ``rog_flow`` (strict <= 6 GB VRAM), no local model exceeds 6 GB VRAM
+  and Nemotron 30B is strictly forbidden.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+CONFIG_DIR = Path(__file__).resolve().parent
+BASE_CONFIG_PATH = CONFIG_DIR / "litellm_cloud_common.yaml"
+DEFAULT_OUTPUT_PATH = CONFIG_DIR / ".generated_config.yaml"
+PROFILE_ENV_VAR = "DSH_MACHINE_PROFILE"
+DEFAULT_PROFILE = "rog_flow"
+SUPPORTED_PROFILES: tuple[str, ...] = ("rog_flow", "epyc")
+
+REQUIRED_ROLE_ALIASES: tuple[str, ...] = (
+    "role-router",
+    "role-fast",
+    "role-rag",
+    "role-coder",
+    "role-planner",
+    "role-architect",
+    "role-vision",
+)
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected YAML mapping in {path}")
+    return data
+
+
+def _merge_model_lists(
+    base_models: list[dict[str, Any]],
+    overlay_models: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Overlay entries replace base entries sharing the same ``model_name``."""
+    overlay_by_name = {
+        entry["model_name"]: entry
+        for entry in overlay_models
+        if isinstance(entry, dict) and entry.get("model_name")
+    }
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in base_models:
+        name = entry.get("model_name")
+        if name in overlay_by_name:
+            merged.append(overlay_by_name[name])
+            seen.add(name)
+        else:
+            merged.append(entry)
+            if name:
+                seen.add(name)
+    for entry in overlay_models:
+        name = entry.get("model_name")
+        if name and name not in seen:
+            merged.append(entry)
+            seen.add(name)
+    return merged
+
+
+def _validate_merged(
+    profile: str,
+    merged: dict[str, Any],
+    overlay_metadata: dict[str, Any],
+) -> None:
+    models = merged.get("model_list") or []
+    names = {entry.get("model_name") for entry in models if isinstance(entry, dict)}
+    missing = [alias for alias in REQUIRED_ROLE_ALIASES if alias not in names]
+    if missing:
+        raise ValueError(f"Missing required LiteLLM role aliases: {missing}")
+
+    if profile == "rog_flow":
+        max_vram = float(overlay_metadata.get("vram_budget_gb", 6))
+        forbidden = tuple(overlay_metadata.get("forbidden_local_patterns") or ())
+        for entry in models:
+            info = entry.get("model_info") or {}
+            params = entry.get("litellm_params") or {}
+            vram = info.get("max_vram_gb")
+            if vram is not None and float(vram) > max_vram:
+                raise ValueError(
+                    f"ROG Flow VRAM budget exceeded ({vram} GB > {max_vram} GB) "
+                    f"for {entry.get('model_name')}"
+                )
+            model_ref = str(params.get("model") or "").lower()
+            label = str(info.get("matrix_label") or "").lower()
+            for pat in forbidden:
+                if fnmatch.fnmatch(model_ref, pat.lower()) or (
+                    info.get("tier", "").startswith("local")
+                    and fnmatch.fnmatch(label, pat.lower())
+                ):
+                    raise ValueError(
+                        f"Forbidden model pattern {pat!r} on ROG Flow: "
+                        f"{entry.get('model_name')}"
+                    )
+
+
+def build_config(
+    profile: str | None = None,
+    *,
+    config_dir: Path = CONFIG_DIR,
+) -> dict[str, Any]:
+    selected = (
+        profile or os.getenv(PROFILE_ENV_VAR, DEFAULT_PROFILE)
+    ).strip().lower()
+    if selected not in SUPPORTED_PROFILES:
+        raise ValueError(
+            f"Unsupported profile {selected!r}; expected one of {SUPPORTED_PROFILES}"
+        )
+    base = _load_yaml(config_dir / "litellm_cloud_common.yaml")
+    overlay = _load_yaml(config_dir / f"overlay_{selected}.yaml")
+
+    merged_models = _merge_model_lists(
+        list(base.get("model_list") or []),
+        list(overlay.get("model_list") or []),
+    )
+    litellm_settings = dict(base.get("litellm_settings") or {})
+    litellm_settings.update(overlay.get("litellm_settings") or {})
+
+    general_settings = dict(base.get("general_settings") or {})
+    general_settings.update(overlay.get("general_settings") or {})
+
+    merged: dict[str, Any] = {
+        "model_list": merged_models,
+        "litellm_settings": litellm_settings,
+        "general_settings": general_settings,
+    }
+    _validate_merged(selected, merged, dict(overlay.get("overlay_metadata") or {}))
+    return merged
+
+
+def write_generated_config(
+    profile: str | None = None,
+    *,
+    output_path: Path = DEFAULT_OUTPUT_PATH,
+    config_dir: Path = CONFIG_DIR,
+) -> Path:
+    selected = (
+        profile or os.getenv(PROFILE_ENV_VAR, DEFAULT_PROFILE)
+    ).strip().lower()
+    merged = build_config(selected, config_dir=config_dir)
+    header = (
+        f"# AUTO-GENERATED by build_litellm_config.py (profile={selected})\n"
+        "# Do not edit manually — edit litellm_cloud_common.yaml or overlay_*.yaml.\n"
+    )
+    rendered = header + yaml.safe_dump(
+        merged, sort_keys=False, allow_unicode=True
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(rendered, encoding="utf-8")
+    return output_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--profile",
+        choices=SUPPORTED_PROFILES,
+        default=None,
+        help=f"Machine profile (default: ${PROFILE_ENV_VAR} or {DEFAULT_PROFILE}).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT_PATH,
+        help="Destination path for merged LiteLLM config YAML.",
+    )
+    args = parser.parse_args(argv)
+    target = write_generated_config(args.profile, output_path=args.output)
+    print(f"LiteLLM config generated: {target}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,7 +15,6 @@ from model_router import (
     resolve_escalation_budget_ratio,
     resolve_multimodal_fallback_model,
 )
-from scripts.run_batch_audit import run_batch_audit
 from services.cloud_vision_extractor import (
     ESCALATION_REASON,
     CloudEscalationBudget,
@@ -182,43 +181,6 @@ def test_local_extractor_enforces_strict_timeout(tmp_path: Path) -> None:
         )
 
 
-def test_batch_audit_warns_when_escalation_ratio_exceeds_quota(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    pymupdf = pytest.importorskip("pymupdf")
-    corpus = tmp_path / "input"
-    corpus.mkdir()
-    document = pymupdf.open()
-    document.new_page()
-    document.save(str(corpus / "scan.pdf"))
-    document.close()
-
-    def escalating_extractor(source: Path) -> dict[str, Any]:
-        payload = _payload()
-        payload["metadata"]["fallback_reason"] = ESCALATION_REASON
-        return payload
-
-    with caplog.at_level(logging.WARNING, logger="DSH-Core.BatchAudit"):
-        result = run_batch_audit(
-            corpus,
-            output_dir=tmp_path / "audit",
-            vision="hybrid",
-            vision_extractor=escalating_extractor,
-        )
-
-    guard = result.summary["cloud_escalations"]
-    assert guard["count"] == 1
-    assert guard["ratio"] == 1.0
-    assert guard["exceeded"] is True
-    assert guard["budget"]["max"] == 1
-    assert guard["budget"]["used"] == 0
-    assert guard["budget"]["external_extractor"] is True
-    assert result.manifest["escalation_guard"]["exceeded"] is True
-    assert any("Quota d'escalade" in record.message for record in caplog.records)
-    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
-    assert "DÉPASSÉ" in report
-
-
 def test_resolve_escalation_budget_ratio() -> None:
     variable = "CLOUD_ESCALATION_BUDGET_RATIO"
     assert (
@@ -232,51 +194,3 @@ def test_resolve_escalation_budget_ratio() -> None:
         resolve_escalation_budget_ratio(environ={variable: "invalid"})
         == DEFAULT_ESCALATION_BUDGET_RATIO
     )
-
-
-def test_batch_audit_budget_cuts_off_escalations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pymupdf = pytest.importorskip("pymupdf")
-    corpus = tmp_path / "input"
-    corpus.mkdir()
-    for index, size in enumerate((200, 260), start=1):
-        document = pymupdf.open()
-        document.new_page(width=size, height=size)
-        document.save(str(corpus / f"scan_{index}.pdf"))
-        document.close()
-
-    def factory(mode: str, budget: Any = None) -> HybridVisionExtractor:
-        assert mode == "hybrid"
-        return HybridVisionExtractor(
-            local=_RaisingLocal(
-                RuntimeError("INVALID_VISION_PAYLOAD: montant TTC absent")
-            ),
-            cloud=lambda source: _payload(),
-            budget=budget,
-        )
-
-    monkeypatch.setattr("scripts.run_batch_audit.build_vision_extractor", factory)
-
-    result = run_batch_audit(
-        corpus,
-        output_dir=tmp_path / "audit",
-        vision="hybrid",
-        max_cloud_escalations=1,
-    )
-
-    assert result.summary["decisions"] == {"VALIDATED": 1, "HITL": 1, "REJECTED": 0}
-    guard = result.summary["cloud_escalations"]
-    assert guard["count"] == 1
-    assert guard["budget"]["max"] == 1
-    assert guard["budget"]["used"] == 1
-    assert guard["budget"]["exhausted"] is True
-    codes = {
-        point["code"]
-        for record in result.records
-        for point in record["blocking_points"]
-    }
-    assert "ESCALATED_TO_CLOUD" in codes
-    assert "ESCALATION_BUDGET_EXCEEDED" in codes
-    report = (result.run_dir / "report.md").read_text(encoding="utf-8")
-    assert "Budget escalade : 1/1" in report

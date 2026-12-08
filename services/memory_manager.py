@@ -1,8 +1,12 @@
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional, Protocol
 
-from repositories.graph_repository import GraphRepository
 from repositories.skills_repository import SkillsRepository
 from repositories.memory_repository import MemoryRepository
+
+
+class GraphRepository(Protocol):
+    def document_exists(self, document_hash: str) -> bool: ...
+    def save_invoice_graph(self, *args: Any, **kwargs: Any) -> bool: ...
 
 class MemoryManager:
     """
