@@ -255,7 +255,37 @@ def test_tuile_switcher_fastapi_endpoints(tmp_path: Path):
         json={"machine": "epyc", "composition_id": "comp_2_catalogue", "tier": "high", "phase2_comfyui": True},
     )
     assert r_prev.status_code == 200
-    assert r_prev.json()["vram"]["phase"] == "phase2_comfyui_48gb"
+    prev_data = r_prev.json()
+    assert prev_data["vram"]["phase"] == "phase2_comfyui_48gb"
+    # Phase 2 Cloud labels must not concatenate old local 44 Go / resident labels
+    planner_slot = next(s for s in prev_data["main_slots"] if s["role"] == "role-planner")
+    assert "Cloud DeepSeek 1017" in planner_slot["model_display"]
+    assert "44 Go" not in planner_slot["model_display"]
+    assert "résident" not in planner_slot["model_display"]
+    # ComfyUI suite card with 4 tools + CPU+RAM Local Pur note
+    assert prev_data["comfyui_suite"] is not None
+    tool_names = [t["name"] for t in prev_data["comfyui_suite"]["tools"]]
+    assert tool_names == [
+        "FLUX.3",
+        "AlphaAnything [Essai]",
+        "PixelMatte [Essai]",
+        "Kandinsky Image SR 2.0 [Essai]",
+    ]
+    assert prev_data["comfyui_suite"]["url"] == "http://localhost:8188"
+    assert "CPU+RAM" in prev_data["comfyui_suite"]["cpu_ram_local_pur_note"]
+
+    # Composition 3 (PLV) in EPYC Local Pur + Phase 2 uses Qwen4-35B-A3B in CPU+RAM
+    r_plv = client.post(
+        "/api/preview",
+        json={"machine": "epyc", "composition_id": "comp_3_plv", "tier": "local_pur", "phase2_comfyui": True},
+    )
+    assert r_plv.status_code == 200
+    plv_fast = next(s for s in r_plv.json()["main_slots"] if s["role"] == "role-fast")
+    assert "CPU+RAM" in plv_fast["model_display"]
+    assert plv_fast["backend"] == "Local (CPU+RAM)"
+
+    # Windows launcher .bat exists
+    assert (Path(__file__).resolve().parent.parent / "Lancer_Tuile_Switcher.bat").exists()
 
     r_aux = client.post(
         "/api/hermes-auxiliary",

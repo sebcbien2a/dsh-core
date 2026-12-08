@@ -421,6 +421,17 @@ _HTML_UI = r"""<!DOCTYPE html>
     </table>
   </section>
 
+  <section id="comfyuiCard" class="card hidden">
+    <h2>
+      <span id="comfyuiTitle">Suite ComfyUI active (Phase 2 — 48 Go VRAM)</span>
+      <a id="comfyuiLink" href="http://localhost:8188" target="_blank" rel="noopener" class="btn primary" style="text-decoration:none;font-size:.82rem;padding:6px 12px;">
+        Ouvrir ComfyUI (http://localhost:8188)
+      </a>
+    </h2>
+    <div id="comfyuiTools" class="chips"></div>
+    <div id="comfyuiCpuRamNote" class="alert ok hidden"></div>
+  </section>
+
   <section class="card">
     <h2>Slots principaux de la composition</h2>
     <table>
@@ -571,6 +582,30 @@ async function refreshPreview() {
       <td>${s.model_display}</td>
       <td><span class="pill">${s.backend}</span></td>
     </tr>`).join("");
+
+  // ComfyUI Phase 2 suite card (Compositions 2, 3, 6)
+  const comfyCard = document.getElementById("comfyuiCard");
+  if (view.comfyui_suite) {
+    comfyCard.classList.remove("hidden");
+    const cs = view.comfyui_suite;
+    document.getElementById("comfyuiTitle").textContent =
+      cs.title + (cs.active_phase2 ? " — ACTIVE" : " — disponible en Phase 2 EPYC");
+    const link = document.getElementById("comfyuiLink");
+    link.href = cs.url;
+    link.textContent = `Ouvrir ComfyUI (${cs.url})`;
+    document.getElementById("comfyuiTools").innerHTML = cs.tools.map(t =>
+      `<span class="pill ${t.trial ? "info" : "ok"}">${t.name} — ${t.role}</span>`
+    ).join("");
+    const noteEl = document.getElementById("comfyuiCpuRamNote");
+    if (cs.cpu_ram_local_pur_note) {
+      noteEl.textContent = "💡 " + cs.cpu_ram_local_pur_note;
+      noteEl.classList.remove("hidden");
+    } else {
+      noteEl.classList.add("hidden");
+    }
+  } else {
+    comfyCard.classList.add("hidden");
+  }
 
   // Hermes auxiliary slots
   const ab = document.getElementById("auxSlotsBody");

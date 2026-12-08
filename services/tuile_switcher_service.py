@@ -240,9 +240,31 @@ def resolve_tile_view(
                 model_display = f"{info.get('matrix_label', alias)} [Local Pur]"
                 is_cloud = False
         if vram.phase == "phase2_comfyui_48gb" and machine == "epyc":
-            if alias in ("role-fast", "role-planner", "role-router"):
-                model_display = f"{model_display} (Cloud — GPU réservé Phase 2 ComfyUI 48 Go)"
+            if tier == "local_pur" and composition_id in ("comp_2_catalogue", "comp_3_plv") and alias in (
+                "role-fast",
+                "role-planner",
+                "role-router",
+                "role-rag",
+            ):
+                model_display = "Qwen4-35B-A3B en CPU+RAM (0 Go VRAM pris à ComfyUI)"
+                is_cloud = False
+                backend_label = "Local (CPU+RAM)"
+            elif alias in ("role-fast", "role-router"):
+                model_display = "Cloud Qwen4-35B-A3B (GPU réservé Phase 2 ComfyUI 48 Go)"
                 is_cloud = True
+                backend_label = "Cloud (OpenRouter)"
+            elif alias == "role-planner":
+                model_display = "Cloud DeepSeek 1017 (GPU réservé Phase 2 ComfyUI 48 Go)"
+                is_cloud = True
+                backend_label = "Cloud (OpenRouter)"
+            elif alias == "role-rag":
+                model_display = "Cloud DeepSeek 1017 / Qwen4-35B-A3B (GPU réservé Phase 2 ComfyUI 48 Go)"
+                is_cloud = True
+                backend_label = "Cloud (OpenRouter)"
+            else:
+                backend_label = "Cloud (OpenRouter)" if is_cloud else "Local"
+        else:
+            backend_label = "Cloud (OpenRouter)" if is_cloud else "Local"
 
         main_slots.append(
             {
@@ -250,7 +272,7 @@ def resolve_tile_view(
                 "harness": slot.get("harness", ""),
                 "purpose": slot.get("purpose", ""),
                 "model_display": model_display,
-                "backend": "Cloud (OpenRouter)" if is_cloud else "Local",
+                "backend": backend_label,
                 "is_challenger": bool(override_slug),
                 "trial": bool(info.get("trial", False)),
                 "max_vram_gb": info.get("max_vram_gb"),
@@ -283,6 +305,23 @@ def resolve_tile_view(
             }
         )
 
+    comfy_cfg = registry.get("comfyui_phase2_suite") or {}
+    eligible_comfy = set(comfy_cfg.get("eligible_compositions") or ())
+    cpu_ram_comps = set(comfy_cfg.get("epyc_local_pur_cpu_ram_compositions") or ())
+    comfyui_suite = None
+    if composition_id in eligible_comfy:
+        comfyui_suite = {
+            "title": comfy_cfg.get("title", "Suite ComfyUI active (Phase 2 — 48 Go VRAM)"),
+            "url": comfy_cfg.get("url", "http://localhost:8188"),
+            "active_phase2": machine == "epyc" and vram.phase == "phase2_comfyui_48gb",
+            "tools": list(comfy_cfg.get("tools") or []),
+            "cpu_ram_local_pur_note": (
+                comfy_cfg.get("epyc_local_pur_cpu_ram_note")
+                if composition_id in cpu_ram_comps
+                else None
+            ),
+        }
+
     return {
         "machine": machine,
         "machine_label": registry["machines"][machine]["label"],
@@ -293,6 +332,7 @@ def resolve_tile_view(
         "phase2_comfyui": phase2_comfyui,
         "vram": vram.to_dict(),
         "main_slots": main_slots,
+        "comfyui_suite": comfyui_suite,
         "hermes_auxiliary": {
             "idle_vram_mb": aux_section.get("idle_vram_mb", 0),
             "hidden_from_desktop_ui": list(aux_section.get("hidden_from_desktop_ui") or []),

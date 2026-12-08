@@ -10,6 +10,31 @@ matrix_reference: "Matrice DRH IA 06/12/2026"
 litellm_proxy_url: "http://localhost:4000/v1"
 drh_journal_path: "A:\\obsidian\\dsh-vault\\06-journal\\TESTS_MODELES_DRH.md"
 
+comfyui_phase2_suite:
+  title: "Suite ComfyUI active (Phase 2 — 48 Go VRAM)"
+  url: "http://localhost:8188"
+  eligible_compositions:
+    - comp_2_catalogue
+    - comp_3_plv
+    - comp_6_media_comfyui
+  epyc_local_pur_cpu_ram_compositions:
+    - comp_2_catalogue
+    - comp_3_plv
+  epyc_local_pur_cpu_ram_note: "Sur EPYC en mode Local Pur (Compositions 2 Catalogue et 3 PLV), Qwen4-35B-A3B peut tourner en CPU+RAM (256 Go RAM) — 0 Go VRAM pris à ComfyUI."
+  tools:
+    - name: "FLUX.3"
+      role: "Génération d'images haute fidélité"
+      trial: false
+    - name: "AlphaAnything [Essai]"
+      role: "Détourage alpha avancé"
+      trial: true
+    - name: "PixelMatte [Essai]"
+      role: "Matting précision bords & transparences"
+      trial: true
+    - name: "Kandinsky Image SR 2.0 [Essai]"
+      role: "Upscale & super-résolution"
+      trial: true
+
 machines:
   rog_flow:
     id: rog_flow
@@ -310,7 +335,9 @@ compositions:
     description: "Création de supports PLV, argumentaires techniques peintures/résines et contrôle visuel avant impression."
     epyc_phase: phase1_code_48gb
     uses_deepseek_resident_on_epyc: false
-    supports_phase2_comfyui_option: false
+    supports_phase2_comfyui_option: true
+    phase2_option_label: "Option Phase 2 ComfyUI (détourage / upscale PLV — exclusif 48 Go EPYC)"
+    phase2_epyc_vram_gb: 48.0
     default_tier: high
     estimated_vram_gb:
       rog_flow:
