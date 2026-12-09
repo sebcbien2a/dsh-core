@@ -751,9 +751,12 @@ def render_plaquette_html(
             if p.get("secondary_photo_path"):
                 uri2 = _image_to_data_uri(commercial_root / p["secondary_photo_path"], max_size=(200, 200))
                 if uri2:
+                    ratio = float(p.get("secondary_height_ratio") or 0.75)
+                    sec_px = max(44, int(round(98 * ratio)))
                     sec_photo_html = (
                         '<span class="kit-plus">+</span>'
-                        f'<div class="p-media p-media-sec"><img class="p-thumb" src="{uri2}" alt="Durcisseur" /></div>'
+                        f'<div class="p-media p-media-sec"><img class="p-thumb-sec" src="{uri2}" '
+                        f'style="max-height:{sec_px}px;" alt="Durcisseur" /></div>'
                     )
 
             rem_label = str(p.get("remise_label") or "PRIX NET")
@@ -765,6 +768,8 @@ def render_plaquette_html(
             if is_discount and p.get("prix_ht") is not None:
                 tarif_strike = f'<span class="price-old">{_fmt_eur(p.get("prix_ht"))} HT</span>'
 
+            price_note = str(p.get("price_note") or "").strip()
+            note_html = f'<span class="price-note">{html.escape(price_note)}</span>' if price_note else ""
             net_price = (
                 f'{_fmt_eur(p.get("prix_propose_ht"))} <span class="ht-unit">HT</span>'
                 if p.get("prix_propose_ht") is not None
@@ -789,7 +794,7 @@ def render_plaquette_html(
                 f'    {cond_html}'
                 '    <div class="p-price-row">'
                 f'      <span class="{badge_cls}">{html.escape(badge_txt)}</span>'
-                f'      <div class="p-prices">{tarif_strike}<span class="price-net">{net_price}</span></div>'
+                f'      <div class="p-prices">{tarif_strike}<span class="price-net">{net_price}</span>{note_html}</div>'
                 '    </div>'
                 '  </div>'
                 '</div>'
@@ -906,14 +911,16 @@ def render_plaquette_html(
     align-items: center; break-inside: avoid;
   }}
   .p-card-full {{ padding: 13px 16px; gap: 18px; }}
-  .p-media-group {{ display: flex; align-items: center; gap: 8px; flex-shrink: 0; }}
-  .kit-plus {{ font-size: 20px; font-weight: 800; color: {APD_BRAND['accent_hex']}; line-height: 1; }}
+  .p-media-group {{ display: flex; align-items: flex-end; gap: 8px; flex-shrink: 0; }}
+  .kit-plus {{ font-size: 20px; font-weight: 800; color: {APD_BRAND['accent_hex']}; line-height: 1; padding-bottom: 18px; }}
   .p-media {{
-    width: 108px; height: 108px; flex: 0 0 108px; display: flex; align-items: center;
+    width: 108px; height: 108px; flex: 0 0 108px; display: flex; align-items: flex-end;
     justify-content: center; border: 1px solid #E2E8F0; border-radius: 7px; background: #FFFFFF; padding: 4px;
   }}
-  .p-media-sec {{ width: 88px; height: 96px; flex: 0 0 88px; }}
+  .p-media-sec {{ width: 88px; height: 108px; flex: 0 0 88px; }}
   .p-thumb {{ max-width: 100px; max-height: 100px; object-fit: contain; }}
+  .p-thumb-sec {{ max-width: 80px; object-fit: contain; }}
+  .price-note {{ font-size: 10.5px; color: {APD_BRAND['accent_hex']}; font-weight: 700; margin-top: 1px; }}
   .p-thumb-empty {{ font-size: 10px; color: #94A3B8; text-align: center; }}
   .p-body {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }}
   .p-top {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
@@ -1057,14 +1064,15 @@ def _render_plaquette_pdf_reportlab(
         author=APD_BRAND["company_name"],
     )
 
-    def _load_rl_thumb(photo_rel: Optional[str], box_mm: float) -> Any:
+    def _load_rl_thumb(photo_rel: Optional[str], max_w_mm: float, max_h_mm: Optional[float] = None) -> Any:
+        mh = max_h_mm if max_h_mm is not None else max_w_mm
         if photo_rel:
             img_file = commercial_root / photo_rel
             if img_file.exists() and img_file.suffix.lower() != ".svg":
                 try:
-                    im_rgb = _open_rgb_on_white(img_file, max_size=(280, 280))
+                    im_rgb = _open_rgb_on_white(img_file, max_size=(300, 300))
                     w_px, h_px = im_rgb.size
-                    scale = min((box_mm * mm) / max(w_px, 1), (box_mm * mm) / max(h_px, 1))
+                    scale = min((max_w_mm * mm) / max(w_px, 1), (mh * mm) / max(h_px, 1))
                     buf = io.BytesIO()
                     im_rgb.save(buf, format="PNG")
                     buf.seek(0)
@@ -1074,11 +1082,18 @@ def _render_plaquette_pdf_reportlab(
         return Paragraph("<font color='#94A3B8' size='7.5'>Visuel<br/>à venir</font>", s_small)
 
     s_plus = ParagraphStyle("PlPlus", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=14, textColor=accent, alignment=1)
-    s_price_right = ParagraphStyle("PlPriceR", parent=styles["Normal"], fontSize=10, leading=14, alignment=2, textColor=primary)
+    s_price_right = ParagraphStyle("PlPriceR", parent=styles["Normal"], fontSize=10, leading=13.5, alignment=2, textColor=primary)
 
     def _build_full_width_kit_card(p: dict[str, Any]) -> Table:
-        thumb1 = _load_rl_thumb(p.get("photo_path"), 30)
-        thumb2 = _load_rl_thumb(p.get("secondary_photo_path"), 26) if p.get("secondary_photo_path") else ""
+        main_h_mm = 31.0
+        ratio = float(p.get("secondary_height_ratio") or 0.72)
+        sec_h_mm = round(main_h_mm * ratio, 1)
+        thumb1 = _load_rl_thumb(p.get("photo_path"), 29.0, main_h_mm)
+        thumb2 = (
+            _load_rl_thumb(p.get("secondary_photo_path"), 24.0, sec_h_mm)
+            if p.get("secondary_photo_path")
+            else ""
+        )
         plus_cell = Paragraph("+", s_plus) if p.get("secondary_photo_path") else ""
 
         marque = html.escape(str(p.get("marque", "")).upper())
@@ -1107,22 +1122,40 @@ def _render_plaquette_pdf_reportlab(
             if p.get("prix_propose_ht") is not None
             else "<font color='#B45309'><b>Tarif à confirmer</b></font>"
         )
+        price_note = str(p.get("price_note") or "").strip()
+        note_line = f"<br/><font color='#0088B8' size='7.8'><b>{html.escape(price_note)}</b></font>" if price_note else ""
         price_p = Paragraph(
             f"<font color='{badge_color}' size='9'><b>[{badge_txt}]</b></font><br/>"
-            f"{old_line}{net_line}",
+            f"{old_line}{net_line}{note_line}",
             s_price_right,
         )
 
-        row_cells = [thumb1, plus_cell, thumb2, info_p, price_p]
-        card = Table([row_cells], colWidths=[31 * mm, 6 * mm, 27 * mm, 82 * mm, 40 * mm])
+        # Nested bottom-aligned visuals table so smaller hardener sits on the same baseline as main can
+        vis_tbl = Table([[thumb1, plus_cell, thumb2]], colWidths=[30 * mm, 6 * mm, 26 * mm])
+        vis_tbl.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (0, 0), "BOTTOM"),
+                    ("VALIGN", (1, 0), (1, 0), "MIDDLE"),
+                    ("VALIGN", (2, 0), (2, 0), "BOTTOM"),
+                    ("ALIGN", (0, 0), (2, 0), "CENTER"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ]
+            )
+        )
+
+        card = Table([[vis_tbl, info_p, price_p]], colWidths=[64 * mm, 82 * mm, 40 * mm])
         card.setStyle(
             TableStyle(
                 [
                     ("BOX", (0, 0), (-1, -1), 0.75, border),
                     ("BACKGROUND", (0, 0), (-1, -1), colors.white),
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("ALIGN", (0, 0), (2, 0), "CENTER"),
-                    ("ALIGN", (4, 0), (4, 0), "RIGHT"),
+                    ("ALIGN", (0, 0), (0, 0), "CENTER"),
+                    ("ALIGN", (2, 0), (2, 0), "RIGHT"),
                     ("LEFTPADDING", (0, 0), (-1, -1), 4),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 6),
                     ("TOPPADDING", (0, 0), (-1, -1), 5.5),
@@ -1177,11 +1210,13 @@ def _render_plaquette_pdf_reportlab(
             if p.get("prix_propose_ht") is not None
             else "<font color='#B45309'><b>Tarif à confirmer</b></font>"
         )
+        price_note = str(p.get("price_note") or "").strip()
+        note_part = f"<br/><font color='#0088B8' size='{cond_sz}'><b>{html.escape(price_note)}</b></font>" if price_note else ""
 
         body_p = Paragraph(
             f"<font color='#0088B8' size='{brand_sz}'><b>{marque}</b></font>{ref_part}<br/>"
             f"<b>{desig}</b>{cond_part}<br/>"
-            f"<font color='{badge_color}' size='{brand_sz}'><b>[{badge_txt}]</b></font>  {old_part}{net_part}",
+            f"<font color='{badge_color}' size='{brand_sz}'><b>[{badge_txt}]</b></font>  {old_part}{net_part}{note_part}",
             card_style,
         )
 
@@ -1378,27 +1413,32 @@ def _resolve_excel_line_against_index(
     brand = normalize_brand(raw_brand, fallback=raw_brand or "APD")
 
     # Explicit business correction: GARNISSANT 444 at 62 EUR HT is QREFINISH Kit Q 40-444 (4,375 L)
+    # Single 3.5L primer tin + single smaller 875ml hardener tin + color variants note
     if "garnissant 444" in folded_all or ("444" in folded_all and "appret" in folded_all):
-        p1 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444_Primer_Cans.png"
+        p1 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444_Single_3_5L.png"
         if not (commercial_root / p1).exists():
             p1 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444_High_Build_Primer_Kit.png"
-        p2 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444H_Hardener.png"
+        p2 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444H_Single_875ml.png"
+        if not (commercial_root / p2).exists():
+            p2 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444H_Hardener.png"
         return (
             {
                 "famille": "Apprêts & Vernis",
                 "type_label": type_label,
                 "marque": "Qrefinish",
                 "reference": "Q 40-444",
-                "designation": "Apprêt garnissant 2K High Build Primer 4:1 (gris / noir / blanc)",
-                "conditionnement": "Kit 3,5 L + durcisseur Q 40-444H 875 ml (soit 4,375 L)",
+                "designation": "Apprêt garnissant 2K High Build Primer 4:1",
+                "conditionnement": "Kit 3,5 L + durcisseur Q 40-444H 875 ml (4,375 L) — Existe en noir, blanc et gris",
                 "prix_ht": None,
                 "remise_client_pct": 0.0,
                 "remise_label": "PRIX NET",
                 "prix_propose_ht": round(value, 2) if value is not None else 62.0,
+                "price_note": "",
                 "quantite": 1.0,
                 "total_ligne_ht": round(value, 2) if value is not None else 62.0,
                 "photo_path": p1 if (commercial_root / p1).exists() else None,
                 "secondary_photo_path": p2 if (commercial_root / p2).exists() else None,
+                "secondary_height_ratio": 0.62,
                 "ft_path": None,
             },
             None,
@@ -1468,16 +1508,20 @@ def _resolve_excel_line_against_index(
         designation = "Colle plastique bi-composant Q-Refinish 50-400"
     elif brand == "Paintcar" and "garnissant sublime" in folded_all:
         ref_out = "3302045"
-        designation = "Apprêt garnissant Primer Sublime (Gris / Noir / Blanc)"
-        conditionnement = "Kit apprêt 3 L + durcisseur 0,5 L"
+        designation = "Apprêt garnissant Primer Sublime Paintcar"
+        conditionnement = "Kit apprêt 3 L + durcisseur 1 L — Existe en noir, blanc et gris"
     elif brand == "Paintcar" and "efficlear" in folded_all:
         ref_out = "3303170"
         designation = "Vernis EFFICLEAR Paintcar"
-        conditionnement = "Kit vernis + durcisseur (7,5 L)"
+        conditionnement = "Kit 7,5 L (5 L vernis + 2,5 L durcisseur)"
     elif brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all:
         ref_out = "3303146"
         designation = "Vernis Clear Sublime Paintcar"
-        conditionnement = "Kit vernis 5 L + 2 durcisseurs C2000 ou C4000 (7 L)"
+        conditionnement = "Kit 7 L (5 L vernis + 2 × 1 L durcisseur C4000)"
+    elif brand == "Paintcar" and ("3303124" in folded_all or "desengrasante" in folded_all or "degraissant" in folded_all):
+        ref_out = "3303124"
+        designation = "Dégraissant DM Lento Antisiliconas Paintcar"
+        conditionnement = "Kit 10 L (2 bidons de 5 L)"
     elif brand == "Paintcar" and "global soft" in folded_all:
         ref_out = "3301001"
         designation = "Mastic Masilla GLOBAL SOFT Paintcar"
@@ -1541,6 +1585,7 @@ def _resolve_excel_line_against_index(
         (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303170_efficlear.jpg"),
         (brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303146_clear_sublime.jpg"),
         (brand == "Paintcar" and "garnissant sublime" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3302045.jpg"),
+        (brand == "Paintcar" and ("3303124" in folded_all or "desengrasante" in folded_all or "degraissant" in folded_all), "04_photos_plv_branding/photos_produits/Paintcar/3303124_degraissant_2x5L.png"),
         (brand == "Paintcar" and "global soft" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3301001_global_soft.jpg"),
         (brand == "Starchem" and "twinresp" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/TWINRESP-LARGE.png"),
         (brand == "Starchem" and "padm-10v" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/PADM-10V.png"),
@@ -1555,11 +1600,11 @@ def _resolve_excel_line_against_index(
         (brand == "Novol / Spectral" and "noir" in folded_all and ("mat" in folded_all or "sat" in folded_all or "bril" in folded_all), "04_photos_plv_branding/photos_produits/Spectral/crops/34352_spectral_noir_aerosol.png"),
         (brand == "Novol / Spectral" and "structurant" in folded_all, "04_photos_plv_branding/photos_produits/Spectral/crops/34502_spectral_structurant_aerosol.png"),
     ]
-    secondary_photos: list[tuple[bool, str]] = [
-        (brand == "Paintcar" and "garnissant sublime" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg"),
-        (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303001.jpg"),
-        (brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg"),
-        (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272H_Hardener_2_5L.png"),
+    secondary_photos: list[tuple[bool, str, float]] = [
+        (brand == "Paintcar" and "garnissant sublime" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg", 0.78),
+        (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303001.jpg", 0.72),
+        (brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg", 0.80),
+        (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272H_Hardener_2_5L.png", 0.72),
     ]
     photo_path: Optional[str] = None
     for cond_flag, rel_p in direct_photos:
@@ -1571,9 +1616,11 @@ def _resolve_excel_line_against_index(
             photo_path = matched_prod["photo_path"]
 
     secondary_photo_path: Optional[str] = None
-    for cond_flag, rel_p in secondary_photos:
+    secondary_height_ratio = 0.72
+    for cond_flag, rel_p, h_ratio in secondary_photos:
         if cond_flag and (commercial_root / rel_p).exists():
             secondary_photo_path = rel_p
+            secondary_height_ratio = h_ratio
             break
 
     # Pricing calculation (NEVER invent a price, NEVER expose supplier EXW buy price)
@@ -1581,33 +1628,47 @@ def _resolve_excel_line_against_index(
     prix_net_ht: Optional[float] = None
     remise_pct = 0.0
     remise_label = "PRIX NET"
+    price_note = ""
 
-    if mode == "net" and value is not None:
+    # Commercial offer overrides explicitly validated for Clinic Auto v4
+    if brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all:
+        prix_tarif_ht = 190.00
+        prix_net_ht = 135.00
+        remise_pct = 29.0
+        remise_label = "-29 %"
+    elif brand == "Paintcar" and ("3303124" in folded_all or "desengrasante" in folded_all or "degraissant" in folded_all):
+        prix_tarif_ht = 95.02
+        prix_net_ht = 45.00
+        remise_pct = 53.0
+        remise_label = "-53 %"
+        price_note = "les 10 L (soit 22,50 € / 5 L)"
+    elif brand == "Starchem" and "twinresp" in folded_all:
+        prix_tarif_ht = 42.00
+        prix_net_ht = 19.80
+        remise_pct = 53.0
+        remise_label = "-53 %"
+    elif brand == "Starchem" and "padm-10v" in folded_all:
+        prix_tarif_ht = 24.00
+        prix_net_ht = 12.00
+        remise_pct = 50.0
+        remise_label = "-50 %"
+    elif mode == "net" and value is not None:
         prix_net_ht = round(value, 2)
         remise_label = "PRIX NET"
-        # For Paintcar kits with verified public catalogue component prices in 00_INDEX_COMMERCIAL.json,
-        # compute real Kit Tariff HT = sum(components) and real discount badge (never using EXW buy prices).
-        if brand == "Paintcar":
+        if brand == "Paintcar" and "garnissant sublime" in folded_all:
             def _idx_price(ref_code: str) -> Optional[float]:
                 for pp in brand_prods:
                     if str(pp.get("reference", "")).strip() == ref_code and pp.get("prix_ht") is not None:
                         return float(pp["prix_ht"])
                 return None
 
-            kit_tarif: Optional[float] = None
-            if "garnissant sublime" in folded_all:
-                p_main, p_hard = _idx_price("3302045"), _idx_price("3303090")
-                if p_main is not None and p_hard is not None:
-                    kit_tarif = round(p_main + p_hard, 2)
-            elif "sublime" in folded_all and "vernis" in folded_all:
-                p_main, p_hard = _idx_price("3303146"), _idx_price("3303057")
-                if p_main is not None and p_hard is not None:
-                    kit_tarif = round(p_main + 2.0 * p_hard, 2)
-
-            if kit_tarif is not None and kit_tarif > prix_net_ht:
-                prix_tarif_ht = kit_tarif
-                remise_pct = round(((kit_tarif - prix_net_ht) / kit_tarif) * 100.0)
-                remise_label = f"-{int(remise_pct)} %"
+            p_main, p_hard = _idx_price("3302045"), _idx_price("3303090")
+            if p_main is not None and p_hard is not None:
+                kit_tarif = round(p_main + p_hard, 2)
+                if kit_tarif > prix_net_ht:
+                    prix_tarif_ht = kit_tarif
+                    remise_pct = round(((kit_tarif - prix_net_ht) / kit_tarif) * 100.0)
+                    remise_label = f"-{int(remise_pct)} %"
     elif mode == "discount" and value is not None:
         remise_pct = round(value, 2)
         remise_label = f"-{remise_pct:g} %"
@@ -1633,10 +1694,12 @@ def _resolve_excel_line_against_index(
             "remise_client_pct": remise_pct,
             "remise_label": remise_label,
             "prix_propose_ht": prix_net_ht,
+            "price_note": price_note,
             "quantite": 1.0,
             "total_ligne_ht": prix_net_ht,
             "photo_path": photo_path,
             "secondary_photo_path": secondary_photo_path,
+            "secondary_height_ratio": secondary_height_ratio,
             "ft_path": matched_prod.get("ft_path") if matched_prod else None,
         },
         warning_msg,
