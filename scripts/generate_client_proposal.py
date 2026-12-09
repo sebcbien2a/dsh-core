@@ -1,14 +1,15 @@
 """Générateur de propositions tarifaires client HTML + PDF — Assistance Peintures Diffusion.
 
 Lit l'index unifié ``00_INDEX_COMMERCIAL.json`` depuis ``APD_COMMERCIAL_DIR``
-(par défaut ``A:\\obsidian\\dsh-vault\\08-ressources\\commercial``), assemble une
-proposition commerciale aux couleurs d'Assistance Peintures Diffusion (logo APD,
-tableau produits avec photos miniatures, références, prix HT et conditions
-commerciales) et génère les fichiers HTML + PDF dans ``05_propositions_clients\\``.
+(par défaut ``A:\\obsidian\\dsh-vault\\08-ressources\\commercial``), applique les
+règles tarifaires par marque (Prix Tarif HT + colonne Remise % ou mention
+"Prix Net" + colonne Prix Net HT) et génère les fichiers HTML + PDF dans
+``05_propositions_clients\\``.
 
 Usage::
 
-    python scripts/generate_client_proposal.py --client "Carrosserie Martin" --refs "PC-100,NV-200"
+    python scripts/generate_client_proposal.py --client "Carrosserie Clinic Auto" --refs "3301001,MB-10"
+    python scripts/generate_client_proposal.py --profile "A:\\obsidian\\dsh-vault\\08-ressources\\commercial\\05_propositions_clients\\Carrosserie_Clinic_Auto\\selection_clinic_auto.yaml"
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+import yaml
 from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +36,9 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.commercial_indexer import (
     DEFAULT_COMMERCIAL_DIR,
     INDEX_FILENAME,
+    _fold,
     index_commercial_resources,
+    normalize_brand,
 )
 
 load_dotenv()
@@ -115,15 +119,40 @@ def _default_apd_svg_logo() -> str:
 
 
 def _resolve_logo_path(commercial_root: Path, index_data: dict[str, Any]) -> Optional[Path]:
+    candidates: list[Path] = []
     for rel in index_data.get("logos") or []:
-        candidate = commercial_root / rel
-        if candidate.exists():
-            return candidate
+        p = commercial_root / rel
+        if p.exists():
+            candidates.append(p)
     logos_dir = commercial_root / "04_photos_plv_branding" / "logos_APD"
     if logos_dir.exists():
         for p in sorted(logos_dir.iterdir()):
-            if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".svg"}:
-                return p
+            if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".svg"} and p not in candidates:
+                candidates.append(p)
+    # Prefer filename containing "logo" over header/footer banners
+    for p in candidates:
+        if "logo" in _fold(p.name):
+            return p
+    return candidates[0] if candidates else None
+
+
+def _lookup_brand_rule(
+    marque: str,
+    brand_rules: Optional[Mapping[str, Any]],
+) -> Optional[dict[str, Any]]:
+    if not brand_rules:
+        return None
+    norm_m = normalize_brand(marque)
+    folded_m = _fold(marque)
+    folded_norm = _fold(norm_m)
+
+    for raw_key, rule in brand_rules.items():
+        if not isinstance(rule, Mapping):
+            continue
+        fk = _fold(raw_key)
+        nk = _fold(normalize_brand(raw_key))
+        if fk == folded_m or nk == folded_norm or fk in folded_m or folded_m in fk:
+            return dict(rule)
     return None
 
 
@@ -133,6 +162,7 @@ def _select_products(
     references: Optional[Sequence[str]] = None,
     brand_filter: Optional[str] = None,
     extra_discount_pct: float = 0.0,
+    brand_rules: Optional[Mapping[str, Any]] = None,
     quantities: Optional[Mapping[str, float]] = None,
 ) -> list[dict[str, Any]]:
     all_products = list(index_data.get("products") or [])
@@ -150,15 +180,38 @@ def _select_products(
             continue
 
         item = dict(prod)
-        base_net = item.get("prix_net_ht")
-        if base_net is None:
-            base_net = item.get("prix_ht")
-        if base_net is not None and extra_discount_pct > 0:
-            item["remise_client_pct"] = round(extra_discount_pct, 2)
-            item["prix_propose_ht"] = round(float(base_net) * (1.0 - extra_discount_pct / 100.0), 2)
+        tarif_ht = item.get("prix_ht")
+        if tarif_ht is None:
+            tarif_ht = item.get("prix_net_ht")
+
+        rule = _lookup_brand_rule(marque, brand_rules)
+        if rule is not None:
+            mode = _fold(rule.get("mode", "discount"))
+            disc = float(rule.get("discount_pct") or 0.0)
+            if mode == "net" or disc <= 0.0:
+                net_base = item.get("prix_net_ht") if item.get("prix_net_ht") is not None else tarif_ht
+                item["remise_client_pct"] = 0.0
+                item["remise_label"] = str(rule.get("label") or "Prix Net")
+                item["prix_propose_ht"] = round(float(net_base), 2) if net_base is not None else None
+            else:
+                item["remise_client_pct"] = round(disc, 2)
+                item["remise_label"] = f"-{disc:g} %"
+                item["prix_propose_ht"] = (
+                    round(float(tarif_ht) * (1.0 - disc / 100.0), 2)
+                    if tarif_ht is not None
+                    else None
+                )
         else:
-            item["remise_client_pct"] = float(item.get("remise_pct") or 0.0)
-            item["prix_propose_ht"] = round(float(base_net), 2) if base_net is not None else None
+            base_net = item.get("prix_net_ht") if item.get("prix_net_ht") is not None else tarif_ht
+            if base_net is not None and extra_discount_pct > 0:
+                item["remise_client_pct"] = round(extra_discount_pct, 2)
+                item["remise_label"] = f"-{extra_discount_pct:g} %"
+                item["prix_propose_ht"] = round(float(base_net) * (1.0 - extra_discount_pct / 100.0), 2)
+            else:
+                rem = float(item.get("remise_pct") or 0.0)
+                item["remise_client_pct"] = rem
+                item["remise_label"] = f"-{rem:g} %" if rem > 0 else "Prix Net"
+                item["prix_propose_ht"] = round(float(base_net), 2) if base_net is not None else None
 
         qty = qty_map.get(ref.lower(), 1.0)
         item["quantite"] = qty
@@ -205,9 +258,7 @@ def render_proposal_html(
             if uri:
                 photo_cell = f'<img class="thumb" src="{uri}" alt="{html.escape(str(p.get("reference", "")))}" />'
 
-        ft_badge = (
-            '<span class="badge">FT disponible</span>' if p.get("ft_path") else ""
-        )
+        ft_badge = '<span class="badge">FT disponible</span>' if p.get("ft_path") else ""
         cond_txt = (
             f'<div class="sub">{html.escape(str(p.get("conditionnement")))}</div>'
             if p.get("conditionnement")
@@ -217,7 +268,8 @@ def render_proposal_html(
             subtotal_ht += float(p["total_ligne_ht"])
             priced_count += 1
 
-        remise_disp = f'{p.get("remise_client_pct", 0):.1f} %' if p.get("remise_client_pct") else "—"
+        remise_disp = html.escape(str(p.get("remise_label") or "Prix Net"))
+        rem_cls = "net-pill" if remise_disp.lower() == "prix net" else "disc-pill"
         qty_disp = f'{p.get("quantite", 1):g}'
 
         rows_html.append(
@@ -227,7 +279,7 @@ def render_proposal_html(
             f'<div class="brand">{html.escape(str(p.get("marque", "")))}</div></td>'
             f'<td><div class="desig">{html.escape(str(p.get("designation", "")))}</div>{cond_txt}{ft_badge}</td>'
             f'<td class="num">{_fmt_eur(p.get("prix_ht"))}</td>'
-            f'<td class="num">{remise_disp}</td>'
+            f'<td class="num"><span class="{rem_cls}">{remise_disp}</span></td>'
             f'<td class="num strong">{_fmt_eur(p.get("prix_propose_ht"))}</td>'
             f'<td class="num">{qty_disp}</td>'
             f'<td class="num strong">{_fmt_eur(p.get("total_ligne_ht"))}</td>'
@@ -298,6 +350,14 @@ def render_proposal_html(
     display: inline-block; margin-top: 3px; font-size: 10px; padding: 1px 6px;
     border-radius: 999px; background: #E0F2FE; color: #0369A1; font-weight: 600;
   }}
+  .disc-pill {{
+    display: inline-block; padding: 2px 6px; border-radius: 4px;
+    background: #DCFCE7; color: #166534; font-weight: 700; font-size: 11px;
+  }}
+  .net-pill {{
+    display: inline-block; padding: 2px 6px; border-radius: 4px;
+    background: #E2E8F0; color: #334155; font-weight: 600; font-size: 11px;
+  }}
   .num {{ text-align: right; white-space: nowrap; }}
   .strong {{ font-weight: 700; color: {APD_BRAND['primary_hex']}; }}
   .totals {{
@@ -351,9 +411,9 @@ def render_proposal_html(
         <th>Visuel</th>
         <th>Réf. / Marque</th>
         <th>Désignation</th>
-        <th class="num">Tarif HT</th>
-        <th class="num">Remise</th>
-        <th class="num">Net HT</th>
+        <th class="num">Prix Tarif HT</th>
+        <th class="num">Remise %</th>
+        <th class="num">Prix Net HT</th>
         <th class="num">Qté</th>
         <th class="num">Total HT</th>
       </tr>
@@ -441,7 +501,6 @@ def _render_pdf_reportlab(
 
     story: list[Any] = []
 
-    # Header block (Logo / Company left + Meta right)
     left_flow: list[Any] = []
     if logo_path is not None and logo_path.exists() and logo_path.suffix.lower() != ".svg":
         try:
@@ -482,9 +541,8 @@ def _render_pdf_reportlab(
     story.append(header_table)
     story.append(Spacer(1, 6 * mm))
 
-    # Products table
     table_data: list[list[Any]] = [
-        ["Visuel", "Réf. / Marque", "Désignation", "Tarif HT", "Rem.", "Net HT", "Qté", "Total HT"]
+        ["Visuel", "Réf. / Marque", "Désignation", "Prix Tarif HT", "Remise %", "Prix Net HT", "Qté", "Total HT"]
     ]
     subtotal_ht = 0.0
     for p in products:
@@ -513,7 +571,7 @@ def _render_pdf_reportlab(
         if p.get("ft_path"):
             desig_html += " <font color='#0369A1' size='7'>[FT]</font>"
 
-        rem_txt = f"{p.get('remise_client_pct', 0):.1f}%" if p.get("remise_client_pct") else "—"
+        rem_txt = str(p.get("remise_label") or "Prix Net")
         table_data.append(
             [
                 thumb,
@@ -529,7 +587,7 @@ def _render_pdf_reportlab(
 
     prod_table = Table(
         table_data,
-        colWidths=[16 * mm, 28 * mm, 56 * mm, 19 * mm, 13 * mm, 19 * mm, 11 * mm, 20 * mm],
+        colWidths=[15 * mm, 27 * mm, 52 * mm, 20 * mm, 17 * mm, 20 * mm, 11 * mm, 20 * mm],
         repeatRows=1,
     )
     prod_table.setStyle(
@@ -538,7 +596,7 @@ def _render_pdf_reportlab(
                 ("BACKGROUND", (0, 0), (-1, 0), primary),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, 0), 8),
+                ("FONTSIZE", (0, 0), (-1, 0), 7.8),
                 ("FONTSIZE", (3, 1), (-1, -1), 8),
                 ("ALIGN", (0, 0), (0, -1), "CENTER"),
                 ("ALIGN", (3, 0), (-1, -1), "RIGHT"),
@@ -553,7 +611,6 @@ def _render_pdf_reportlab(
     story.append(prod_table)
     story.append(Spacer(1, 5 * mm))
 
-    # Totals
     tva_amount = round(subtotal_ht * vat_rate, 2)
     total_ttc = round(subtotal_ht + tva_amount, 2)
     totals_table = Table(
@@ -582,7 +639,6 @@ def _render_pdf_reportlab(
     story.append(totals_table)
     story.append(Spacer(1, 6 * mm))
 
-    # Commercial conditions
     story.append(Paragraph("CONDITIONS COMMERCIALES", cell_bold))
     story.append(Spacer(1, 2 * mm))
     for cond in conds:
@@ -600,6 +656,7 @@ def generate_client_proposal(
     proposal_title: str = "Proposition Tarifaire",
     client_contact: str = "",
     extra_discount_pct: float = 0.0,
+    brand_rules: Optional[Mapping[str, Any]] = None,
     quantities: Optional[Mapping[str, float]] = None,
     conditions: Optional[Sequence[str]] = None,
     output_dir: Optional[Path] = None,
@@ -618,6 +675,7 @@ def generate_client_proposal(
         references=references,
         brand_filter=brand_filter,
         extra_discount_pct=extra_discount_pct,
+        brand_rules=brand_rules,
         quantities=quantities,
     )
     logo_path = _resolve_logo_path(root, index_data)
@@ -676,9 +734,47 @@ def generate_client_proposal(
     }
 
 
+def generate_proposal_from_profile(
+    profile_path: Path,
+    *,
+    commercial_root: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    issue_date: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Load a client YAML selection profile (e.g. selection_clinic_auto.yaml) and generate HTML+PDF."""
+    cfg = yaml.safe_load(Path(profile_path).read_text(encoding="utf-8")) or {}
+    if not isinstance(cfg, dict) or not cfg.get("client_name"):
+        raise ValueError(f"Profil client YAML invalide : {profile_path}")
+
+    items = list(cfg.get("selected_items") or [])
+    refs = [str(it["reference"]).strip() for it in items if isinstance(it, Mapping) and it.get("reference")]
+    quantities = {
+        str(it["reference"]).strip(): float(it.get("quantite", 1))
+        for it in items
+        if isinstance(it, Mapping) and it.get("reference")
+    }
+    root = commercial_root or Path(cfg.get("commercial_root") or DEFAULT_COMMERCIAL_DIR)
+    out = output_dir or Path(profile_path).parent
+
+    return generate_client_proposal(
+        client_name=str(cfg["client_name"]),
+        commercial_root=root,
+        references=refs or None,
+        brand_filter=cfg.get("brand_filter"),
+        proposal_title=str(cfg.get("proposal_title") or "Proposition Tarifaire"),
+        client_contact=str(cfg.get("client_contact") or ""),
+        brand_rules=cfg.get("brand_rules"),
+        quantities=quantities,
+        conditions=cfg.get("conditions"),
+        output_dir=out,
+        issue_date=issue_date,
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client", required=True, help="Nom du client destinataire.")
+    parser.add_argument("--profile", type=Path, default=None, help="Chemin d'un profil YAML client.")
+    parser.add_argument("--client", default="", help="Nom du client destinataire.")
     parser.add_argument("--contact", default="", help="Contact client (optionnel).")
     parser.add_argument("--title", default="Proposition Tarifaire", help="Titre du document.")
     parser.add_argument("--refs", default="", help="Références séparées par virgule (vide = toutes).")
@@ -688,17 +784,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=None, help="Dossier de sortie.")
     args = parser.parse_args(argv)
 
-    refs = [r.strip() for r in args.refs.split(",") if r.strip()] if args.refs else None
-    result = generate_client_proposal(
-        client_name=args.client,
-        commercial_root=args.root,
-        references=refs,
-        brand_filter=args.brand or None,
-        proposal_title=args.title,
-        client_contact=args.contact,
-        extra_discount_pct=args.discount,
-        output_dir=args.output_dir,
-    )
+    if args.profile:
+        result = generate_proposal_from_profile(
+            args.profile,
+            commercial_root=args.root,
+            output_dir=args.output_dir,
+        )
+    else:
+        if not args.client:
+            parser.error("--client est requis si --profile n'est pas fourni.")
+        refs = [r.strip() for r in args.refs.split(",") if r.strip()] if args.refs else None
+        result = generate_client_proposal(
+            client_name=args.client,
+            commercial_root=args.root,
+            references=refs,
+            brand_filter=args.brand or None,
+            proposal_title=args.title,
+            client_contact=args.contact,
+            extra_discount_pct=args.discount,
+            output_dir=args.output_dir,
+        )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 

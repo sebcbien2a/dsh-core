@@ -3,10 +3,11 @@
 Scanne le dossier unifié Obsidian ``APD_COMMERCIAL_DIR`` (par défaut
 ``A:\\obsidian\\dsh-vault\\08-ressources\\commercial``) et maintient
 ``00_INDEX_COMMERCIAL.json`` contenant :
-- référence, marque, désignation, conditionnement,
-- prix public HT, remise %, prix net HT (depuis Excel/CSV),
-- chemin photo produit (`04_photos_plv_branding/photos_produits`),
-- chemin fiche technique / FDS (`03_catalogues_ft_fds`).
+- produits extraits des tarifs ``.xlsx``, ``.xlsm``, ``.xls``, ``.xlsb``, ``.csv``,
+- catalogues & fiches PDF rangés dans ``01_tarifs_fournisseurs\\``, ``03_catalogues_ft_fds\\``
+  et ``04_photos_plv_branding\\``,
+- chemins photos produits & logos APD,
+- exclusion stricte de ``06_tableaux_commissions`` et ``07_tableaux_encours_clients_black``.
 
 Usage::
 
@@ -37,17 +38,51 @@ INDEX_FILENAME = "00_INDEX_COMMERCIAL.json"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".svg"}
 DOC_EXTENSIONS = {".pdf", ".md", ".txt", ".docx"}
-SPREADSHEET_EXTENSIONS = {".xlsx", ".xlsm", ".csv"}
+SPREADSHEET_EXTENSIONS = {".xlsx", ".xlsm", ".xls", ".xlsb", ".csv"}
+
+# Strict business confidentiality exclusions (NEVER indexed in commercial catalog)
+EXCLUDED_DIR_NAMES = {
+    "06_tableaux_commissions",
+    "07_tableaux_encours_clients_black",
+    "08_rib_clients_fournisseurs",
+}
+
+# Canonical brand normalization
+_BRAND_NORMALIZATION: tuple[tuple[str, str], ...] = (
+    ("paintcar", "Paintcar"),
+    ("indumix", "Indumix"),
+    ("qrefinish", "Qrefinish"),
+    ("q-refinish", "Qrefinish"),
+    ("q refinish", "Qrefinish"),
+    ("starchem", "Starchem"),
+    ("novol", "Novol / Spectral"),
+    ("spectral", "Novol / Spectral"),
+    ("gerko", "Gerko"),
+    ("sagola", "Sagola"),
+    ("bosch", "Bosch"),
+    ("bosh", "Bosch"),
+    ("sia", "Sia"),
+    ("siro", "Siro"),
+    ("teklumin", "Teklumin"),
+    ("interpaint", "Teklumin"),
+    ("porphis", "Porphis"),
+    ("finixa", "Finixa"),
+)
 
 # Column synonym detection (accent-folded lowercase)
 _COL_ALIASES: dict[str, tuple[str, ...]] = {
     "reference": (
         "reference",
+        "references",
         "ref",
         "ref.",
         "code",
         "code article",
         "code produit",
+        "product code",
+        "part-no.",
+        "part-no",
+        "part no",
         "sku",
         "article",
         "art",
@@ -56,32 +91,63 @@ _COL_ALIASES: dict[str, tuple[str, ...]] = {
     "marque": ("marque", "fournisseur", "brand", "fabricant", "gamme"),
     "designation": (
         "designation",
+        "designations",
         "libelle",
         "produit",
+        "product description",
+        "omschrijving / description",
         "description",
         "intitule",
         "nom",
+        "name",
         "nom produit",
     ),
-    "conditionnement": ("conditionnement", "cond", "unite", "format", "colisage", "contenance"),
+    "conditionnement": (
+        "conditionnement",
+        "cond",
+        "cdt",
+        "unite",
+        "unites / carton",
+        "unit size",
+        "pack size",
+        "format",
+        "colisage",
+        "contenance",
+        "pieces",
+    ),
     "prix_ht": (
         "prix ht",
         "prix public ht",
         "prix public",
+        "prix de vente",
+        "prix unite",
         "tarif ht",
         "tarif",
         "pu ht",
         "prix unitaire ht",
         "prix unitaire",
         "prix",
+        "price",
+        "rpp 2025",
+        "rpp 2026",
+        "rpp",
+        "pv ht",
     ),
     "remise_pct": ("remise", "remise %", "remise pct", "tx remise", "taux remise", "discount"),
-    "prix_net_ht": ("prix net ht", "prix net", "net ht", "pu net ht", "tarif net"),
+    "prix_net_ht": (
+        "prix net ht",
+        "prix net",
+        "prix de net",
+        "net ht",
+        "pu net ht",
+        "tarif net",
+        "netto",
+    ),
 }
 
 
 def _fold(text: Any) -> str:
-    raw = str(text or "").strip().lower()
+    raw = str(text or "").replace("\n", " ").replace("\r", " ").strip().lower()
     normalized = unicodedata.normalize("NFKD", raw)
     no_accents = "".join(ch for ch in normalized if not unicodedata.combining(ch))
     return re.sub(r"\s+", " ", no_accents).strip()
@@ -89,6 +155,28 @@ def _fold(text: Any) -> str:
 
 def _norm_token(text: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", _fold(text))
+
+
+def normalize_brand(raw: str, fallback: str = "Autres") -> str:
+    folded = _fold(raw)
+    if not folded:
+        return fallback
+    for needle, canonical in _BRAND_NORMALIZATION:
+        if needle in folded:
+            return canonical
+    return raw.strip() or fallback
+
+
+def is_excluded_path(path: Path, commercial_root: Path) -> bool:
+    """Return True if path resides inside a strictly excluded confidential directory."""
+    try:
+        rel_parts = path.relative_to(commercial_root).parts
+    except ValueError:
+        rel_parts = path.parts
+    for part in rel_parts:
+        if _fold(part) in EXCLUDED_DIR_NAMES:
+            return True
+    return False
 
 
 def _parse_number(value: Any) -> Optional[float]:
@@ -100,7 +188,6 @@ def _parse_number(value: Any) -> Optional[float]:
     if not cleaned:
         return None
     cleaned = cleaned.replace("\u00a0", "").replace(" ", "").replace("€", "").replace("%", "")
-    # Handle European thousands/decimal format (e.g. "1.250,50" -> "1250.50")
     if "," in cleaned and "." in cleaned:
         if cleaned.rfind(",") > cleaned.rfind("."):
             cleaned = cleaned.replace(".", "").replace(",", ".")
@@ -112,6 +199,14 @@ def _parse_number(value: Any) -> Optional[float]:
         return float(cleaned)
     except ValueError:
         return None
+
+
+def _clean_ref(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
 
 
 def _match_header_map(row_values: list[Any]) -> dict[str, int]:
@@ -128,40 +223,82 @@ def _match_header_map(row_values: list[Any]) -> dict[str, int]:
     return mapping
 
 
-def _iter_spreadsheet_rows(file_path: Path) -> Iterable[list[Any]]:
+def _iter_workbook_sheets(file_path: Path) -> Iterable[tuple[str, list[list[Any]]]]:
+    """Yield ``(sheet_name, rows)`` for .csv, .xlsx, .xlsm, .xls, and .xlsb."""
     ext = file_path.suffix.lower()
     if ext == ".csv":
         text = file_path.read_text(encoding="utf-8-sig", errors="replace")
         sample = text[:2048]
         delimiter = ";" if sample.count(";") >= sample.count(",") else ","
         reader = csv.reader(text.splitlines(), delimiter=delimiter)
-        for row in reader:
-            yield list(row)
+        yield (file_path.stem, [list(r) for r in reader])
         return
 
-    import openpyxl
+    if ext in {".xlsx", ".xlsm"}:
+        import openpyxl
 
-    wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-    try:
-        for ws in wb.worksheets:
-            for row in ws.iter_rows(values_only=True):
-                yield list(row)
-    finally:
-        wb.close()
+        wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+        try:
+            for ws in wb.worksheets:
+                yield (ws.title, [list(r) for r in ws.iter_rows(values_only=True)])
+        finally:
+            wb.close()
+        return
+
+    if ext == ".xls":
+        try:
+            import xlrd
+        except ImportError as exc:
+            raise RuntimeError("Module 'xlrd' requis pour lire les fichiers .xls") from exc
+
+        wb = xlrd.open_workbook(str(file_path))
+        for sheet_name in wb.sheet_names():
+            sh = wb.sheet_by_name(sheet_name)
+            rows = [sh.row_values(r) for r in range(sh.nrows)]
+            yield (sheet_name, rows)
+        return
+
+    if ext == ".xlsb":
+        try:
+            from pyxlsb import open_workbook as open_xlsb
+        except ImportError as exc:
+            raise RuntimeError("Module 'pyxlsb' requis pour lire les fichiers .xlsb") from exc
+
+        with open_xlsb(str(file_path)) as wb:
+            for sheet_name in wb.sheets:
+                with wb.get_sheet(sheet_name) as sh:
+                    rows = [[cell.v for cell in row] for row in sh.rows()]
+                yield (sheet_name, rows)
+        return
 
 
-def _extract_products_from_file(
-    file_path: Path,
+def _extract_from_sheet_rows(
+    rows: list[list[Any]],
     *,
+    sheet_name: str,
+    rel_source: str,
     default_brand: str,
     source_tier: str,
-    commercial_root: Path,
 ) -> list[dict[str, Any]]:
-    rows = list(_iter_spreadsheet_rows(file_path))
+    # Only infer brand from sheet_name when sheet_name matches a known brand
+    # (for multi-brand workbooks like "Tarifs paintcar indumix novol...").
+    # Generic sheet names ("Sheet", "Sheet1", "Feuil1", "Bodywork") keep default_brand.
+    matched_sheet_brand = normalize_brand(sheet_name, fallback="")
+    folded_sheet = _fold(sheet_name)
+    is_known_brand_sheet = any(needle in folded_sheet for needle, _ in _BRAND_NORMALIZATION)
+    if is_known_brand_sheet:
+        sheet_brand = matched_sheet_brand
+    elif default_brand and default_brand != "Autres":
+        sheet_brand = default_brand
+    elif folded_sheet not in {"sheet", "sheet1", "sheet2", "feuil1", "feuil2", "infos produits"}:
+        sheet_brand = sheet_name.strip() or "Autres"
+    else:
+        sheet_brand = "Autres"
+
     header_idx: Optional[int] = None
     col_map: dict[str, int] = {}
 
-    for idx, row in enumerate(rows[:25]):
+    for idx, row in enumerate(rows[:30]):
         candidate = _match_header_map(row)
         if "reference" in candidate and (
             "designation" in candidate or "prix_ht" in candidate or "prix_net_ht" in candidate
@@ -170,56 +307,112 @@ def _extract_products_from_file(
             col_map = candidate
             break
 
-    if header_idx is None:
-        return []
-
-    rel_source = str(file_path.relative_to(commercial_root)).replace("\\", "/")
     products: list[dict[str, Any]] = []
 
-    for row in rows[header_idx + 1 :]:
-        if not row or all(cell is None or str(cell).strip() == "" for cell in row):
+    if header_idx is not None:
+        for row in rows[header_idx + 1 :]:
+            if not row or all(cell is None or str(cell).strip() == "" for cell in row):
+                continue
+
+            def _get(key: str) -> Any:
+                col = col_map.get(key)
+                if col is None or col >= len(row):
+                    return None
+                return row[col]
+
+            ref = _clean_ref(_get("reference"))
+            if not ref or len(ref) > 45 or _fold(ref) in {"ref", "code", "part-no.", "product code", "article"}:
+                continue
+            if _fold(ref).startswith("prix ") or _fold(ref).startswith("tarif"):
+                continue
+
+            raw_brand = str(_get("marque") or "").strip()
+            marque = normalize_brand(raw_brand, fallback=sheet_brand) if raw_brand else sheet_brand
+            designation = str(_get("designation") or "").strip()
+            conditionnement = str(_get("conditionnement") or "").strip()
+
+            prix_ht = _parse_number(_get("prix_ht"))
+            # Handle merged price headers (e.g. Starchem 'PRICE' at col 13, values at col 14/15)
+            if prix_ht is None and "prix_ht" in col_map:
+                pcol = col_map["prix_ht"]
+                for offset in (1, 2):
+                    if pcol + offset < len(row):
+                        cand = _parse_number(row[pcol + offset])
+                        if cand is not None and cand > 0:
+                            prix_ht = cand
+                            break
+
+            remise_pct = _parse_number(_get("remise_pct"))
+            prix_net_ht = _parse_number(_get("prix_net_ht"))
+
+            if remise_pct is not None and 0.0 < remise_pct < 1.0:
+                remise_pct = round(remise_pct * 100.0, 2)
+
+            if prix_net_ht is None and prix_ht is not None:
+                if remise_pct is not None:
+                    prix_net_ht = round(prix_ht * (1.0 - remise_pct / 100.0), 4)
+                else:
+                    prix_net_ht = round(prix_ht, 4)
+            elif prix_ht is None and prix_net_ht is not None:
+                prix_ht = round(prix_net_ht, 4)
+
+            if not designation and prix_ht is None and prix_net_ht is None:
+                continue
+
+            products.append(
+                {
+                    "reference": ref,
+                    "marque": marque,
+                    "designation": designation,
+                    "conditionnement": conditionnement,
+                    "prix_ht": round(prix_ht, 2) if prix_ht is not None else None,
+                    "remise_pct": round(remise_pct, 2) if remise_pct is not None else 0.0,
+                    "prix_net_ht": round(prix_net_ht, 2) if prix_net_ht is not None else None,
+                    "source_tarif": f"{rel_source} [{sheet_name}]",
+                    "source_tier": source_tier,
+                    "photo_path": None,
+                    "ft_path": None,
+                    "fds_path": None,
+                }
+            )
+        return products
+
+    # Fallback heuristic for headerless sheets (e.g. PAINTCAR JANVIER 2026: col0=code, col1=name, col5=cond, col8=price)
+    for row in rows:
+        if len(row) < 3:
+            continue
+        ref = _clean_ref(row[0])
+        desig = str(row[1] or "").strip() if len(row) > 1 else ""
+        if not ref or not desig or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]{2,24}$", ref):
+            continue
+        if _fold(ref) in {"ref", "code", "article", "carton", "pallet"}:
             continue
 
-        def _get(key: str) -> Any:
-            col = col_map.get(key)
-            if col is None or col >= len(row):
-                return None
-            return row[col]
-
-        ref = str(_get("reference") or "").strip()
-        if not ref:
+        # Find unit/packaging text & rightmost positive price
+        cond = ""
+        price_val: Optional[float] = None
+        for cell in row[2:]:
+            if isinstance(cell, str) and re.search(r"\b(kg|g|l|ml|mm|m|pcs|u)\b", cell.lower()):
+                if not cond:
+                    cond = cell.strip()
+        for cell in reversed(row[2:]):
+            num = _parse_number(cell)
+            if num is not None and 0.01 <= num <= 50000.0:
+                price_val = num
+                break
+        if price_val is None:
             continue
-
-        marque = str(_get("marque") or default_brand).strip() or "Autres"
-        designation = str(_get("designation") or "").strip()
-        conditionnement = str(_get("conditionnement") or "").strip()
-
-        prix_ht = _parse_number(_get("prix_ht"))
-        remise_pct = _parse_number(_get("remise_pct"))
-        prix_net_ht = _parse_number(_get("prix_net_ht"))
-
-        # Normalize percentage stored as 0.15 in Excel -> 15.0
-        if remise_pct is not None and 0.0 < remise_pct < 1.0:
-            remise_pct = round(remise_pct * 100.0, 2)
-
-        if prix_net_ht is None and prix_ht is not None:
-            if remise_pct is not None:
-                prix_net_ht = round(prix_ht * (1.0 - remise_pct / 100.0), 4)
-            else:
-                prix_net_ht = round(prix_ht, 4)
-        elif prix_ht is None and prix_net_ht is not None:
-            prix_ht = round(prix_net_ht, 4)
 
         products.append(
             {
                 "reference": ref,
-                "marque": marque,
-                "designation": designation,
-                "conditionnement": conditionnement,
-                "prix_ht": round(prix_ht, 2) if prix_ht is not None else None,
-                "remise_pct": round(remise_pct, 2) if remise_pct is not None else 0.0,
-                "prix_net_ht": round(prix_net_ht, 2) if prix_net_ht is not None else None,
-                "source_tarif": rel_source,
+                "marque": sheet_brand,
+                "designation": desig,
+                "conditionnement": cond,
+                "prix_ht": round(price_val, 2),
+                "remise_pct": 0.0,
+                "prix_net_ht": round(price_val, 2),
+                "source_tarif": f"{rel_source} [{sheet_name}]",
                 "source_tier": source_tier,
                 "photo_path": None,
                 "ft_path": None,
@@ -229,13 +422,20 @@ def _extract_products_from_file(
     return products
 
 
-def _collect_asset_index(base_dir: Path, extensions: set[str]) -> list[tuple[str, str, Path]]:
+def _collect_asset_index(
+    base_dirs: list[Path],
+    extensions: set[str],
+    commercial_root: Path,
+) -> list[tuple[str, str, Path]]:
     assets: list[tuple[str, str, Path]] = []
-    if not base_dir.exists():
-        return assets
-    for path in sorted(base_dir.rglob("*")):
-        if path.is_file() and path.suffix.lower() in extensions:
-            assets.append((_norm_token(path.stem), _fold(path.name), path))
+    for base_dir in base_dirs:
+        if not base_dir.exists():
+            continue
+        for path in sorted(base_dir.rglob("*")):
+            if is_excluded_path(path, commercial_root):
+                continue
+            if path.is_file() and path.suffix.lower() in extensions:
+                assets.append((_norm_token(path.stem), _fold(path.name), path))
     return assets
 
 
@@ -277,6 +477,35 @@ def _find_best_asset(
     return best_path
 
 
+def _inspect_pdf_catalogue(pdf_path: Path, commercial_root: Path) -> dict[str, Any]:
+    rel = str(pdf_path.relative_to(commercial_root)).replace("\\", "/")
+    parts = pdf_path.relative_to(commercial_root).parts
+    folder_brand = parts[1] if len(parts) >= 3 else pdf_path.stem
+    marque = normalize_brand(folder_brand, fallback=normalize_brand(pdf_path.stem, fallback="Autres"))
+    pages: Optional[int] = None
+    try:
+        try:
+            import pymupdf as fitz  # type: ignore[import-untyped]
+        except ImportError:
+            import fitz
+
+        with fitz.open(pdf_path) as doc:
+            pages = len(doc)
+    except Exception:
+        pages = None
+
+    folded = _fold(pdf_path.name)
+    kind = "fds" if "fds" in folded else ("ft" if re.search(r"\bft\b|f\.t\.", folded) else "catalogue_tarif_pdf")
+    return {
+        "marque": marque,
+        "filename": pdf_path.name,
+        "path": rel,
+        "pages": pages,
+        "size_bytes": pdf_path.stat().st_size,
+        "kind": kind,
+    }
+
+
 def index_commercial_resources(
     commercial_root: Path = DEFAULT_COMMERCIAL_DIR,
     *,
@@ -290,51 +519,91 @@ def index_commercial_resources(
     suppliers_dir = root / "01_tarifs_fournisseurs"
     master_dir = root / "02_tarif_client_maitre"
     docs_dir = root / "03_catalogues_ft_fds"
-    photos_dir = root / "04_photos_plv_branding" / "photos_produits"
-    logos_dir = root / "04_photos_plv_branding" / "logos_APD"
+    branding_dir = root / "04_photos_plv_branding"
+    photos_dir = branding_dir / "photos_produits"
+    logos_dir = branding_dir / "logos_APD"
 
-    photo_assets = _collect_asset_index(photos_dir, IMAGE_EXTENSIONS)
-    doc_assets = _collect_asset_index(docs_dir, DOC_EXTENSIONS)
+    photo_assets = _collect_asset_index([photos_dir, branding_dir], IMAGE_EXTENSIONS, root)
+    doc_assets = _collect_asset_index([docs_dir, suppliers_dir, branding_dir], DOC_EXTENSIONS, root)
     logos = [
         str(p.relative_to(root)).replace("\\", "/")
-        for _, _, p in _collect_asset_index(logos_dir, IMAGE_EXTENSIONS)
+        for _, _, p in _collect_asset_index([logos_dir], IMAGE_EXTENSIONS, root)
     ]
 
     merged: dict[tuple[str, str], dict[str, Any]] = {}
+    files_read: list[str] = []
+    files_ignored: list[str] = []
+    files_errors: list[dict[str, str]] = []
+    catalogues_pdf: list[dict[str, Any]] = []
 
-    # 1. Supplier tariffs (01_tarifs_fournisseurs/<Marque>/*)
-    if suppliers_dir.exists():
-        for file_path in sorted(suppliers_dir.rglob("*")):
-            if not file_path.is_file() or file_path.suffix.lower() not in SPREADSHEET_EXTENSIONS:
-                continue
-            if file_path.name.startswith("~$"):
-                continue
-            rel_parts = file_path.relative_to(suppliers_dir).parts
-            default_brand = rel_parts[0] if len(rel_parts) >= 2 else "Autres"
-            for prod in _extract_products_from_file(
-                file_path,
-                default_brand=default_brand,
-                source_tier="fournisseur",
-                commercial_root=root,
-            ):
-                key = (_norm_token(prod["marque"]), _norm_token(prod["reference"]))
-                merged[key] = prod
+    # Audit excluded directories explicitly so the report proves zero ingestion
+    for excl_name in sorted(EXCLUDED_DIR_NAMES):
+        excl_dir = root / excl_name
+        if excl_dir.exists():
+            for p in sorted(excl_dir.rglob("*")):
+                if p.is_file():
+                    files_ignored.append(
+                        f"{str(p.relative_to(root)).replace(chr(92), '/')} (exclu: {excl_name})"
+                    )
 
-    # 2. Client master tariff overrides supplier tariffs when same (marque, ref)
-    if master_dir.exists():
-        for file_path in sorted(master_dir.rglob("*")):
-            if not file_path.is_file() or file_path.suffix.lower() not in SPREADSHEET_EXTENSIONS:
+    def _scan_tariff_dir(base_dir: Path, source_tier: str) -> None:
+        if not base_dir.exists():
+            return
+        for file_path in sorted(base_dir.rglob("*")):
+            if not file_path.is_file() or is_excluded_path(file_path, root):
                 continue
+            rel = str(file_path.relative_to(root)).replace("\\", "/")
             if file_path.name.startswith("~$"):
+                files_ignored.append(f"{rel} (fichier temporaire Office)")
                 continue
-            for prod in _extract_products_from_file(
-                file_path,
-                default_brand="APD",
-                source_tier="tarif_client_maitre",
-                commercial_root=root,
-            ):
-                key = (_norm_token(prod["marque"]), _norm_token(prod["reference"]))
-                merged[key] = prod
+
+            ext = file_path.suffix.lower()
+            if ext == ".pdf":
+                catalogues_pdf.append(_inspect_pdf_catalogue(file_path, root))
+                files_read.append(rel)
+                continue
+
+            if ext not in SPREADSHEET_EXTENSIONS:
+                files_ignored.append(f"{rel} (extension {ext or 'sans'} non tabulaire)")
+                continue
+
+            rel_parts = file_path.relative_to(base_dir).parts
+            raw_default = rel_parts[0] if len(rel_parts) >= 2 else file_path.stem
+            default_brand = normalize_brand(raw_default, fallback="Autres")
+
+            try:
+                file_prod_count = 0
+                for sheet_name, rows in _iter_workbook_sheets(file_path):
+                    extracted = _extract_from_sheet_rows(
+                        rows,
+                        sheet_name=sheet_name,
+                        rel_source=rel,
+                        default_brand=default_brand,
+                        source_tier=source_tier,
+                    )
+                    for prod in extracted:
+                        key = (_norm_token(prod["marque"]), _norm_token(prod["reference"]))
+                        merged[key] = prod
+                        file_prod_count += 1
+                files_read.append(rel)
+                if file_prod_count == 0:
+                    files_ignored.append(f"{rel} (0 ligne tarifaire détectée)")
+            except Exception as exc:
+                files_errors.append({"file": rel, "error": str(exc)})
+
+    # 1. Supplier tariffs + PDFs
+    _scan_tariff_dir(suppliers_dir, "fournisseur")
+    # 2. Client master tariffs (overrides supplier entries on identical (marque, ref))
+    _scan_tariff_dir(master_dir, "tarif_client_maitre")
+
+    # 3. Also index PDFs in 03_catalogues_ft_fds and 04_photos_plv_branding
+    for extra_dir in (docs_dir, branding_dir):
+        if not extra_dir.exists():
+            continue
+        for pdf_path in sorted(extra_dir.rglob("*.pdf")):
+            if not is_excluded_path(pdf_path, root):
+                catalogues_pdf.append(_inspect_pdf_catalogue(pdf_path, root))
+                files_read.append(str(pdf_path.relative_to(root)).replace("\\", "/"))
 
     products = sorted(
         merged.values(),
@@ -344,7 +613,11 @@ def index_commercial_resources(
     with_photo = 0
     with_ft = 0
     with_fds = 0
+    by_brand: dict[str, int] = {}
+
     for prod in products:
+        by_brand[prod["marque"]] = by_brand.get(prod["marque"], 0) + 1
+
         photo = _find_best_asset(prod["reference"], prod["marque"], photo_assets)
         if photo is not None:
             prod["photo_path"] = str(photo.relative_to(root)).replace("\\", "/")
@@ -372,17 +645,27 @@ def index_commercial_resources(
             with_fds += 1
 
     payload = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "commercial_root": str(root),
+        "excluded_directories": sorted(EXCLUDED_DIR_NAMES),
         "stats": {
             "total_products": len(products),
+            "by_brand": dict(sorted(by_brand.items(), key=lambda kv: (-kv[1], kv[0]))),
             "with_photo": with_photo,
             "with_ft": with_ft,
             "with_fds": with_fds,
+            "catalogues_pdf_count": len(catalogues_pdf),
             "logos_found": len(logos),
+            "files_read_count": len(files_read),
+            "files_ignored_count": len(files_ignored),
+            "files_errors_count": len(files_errors),
         },
+        "files_read": files_read,
+        "files_ignored": files_ignored,
+        "files_errors": files_errors,
         "logos": logos,
+        "catalogues_pdf": catalogues_pdf,
         "products": products,
     }
 
@@ -413,8 +696,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     stats = index["stats"]
     print(
         f"Index commercial généré : {args.output or (args.root / INDEX_FILENAME)} "
-        f"({stats['total_products']} produits, {stats['with_photo']} photos, {stats['with_ft']} FT)"
+        f"({stats['total_products']} produits, {stats['catalogues_pdf_count']} PDF, "
+        f"{stats['with_photo']} photos, {stats['with_ft']} FT, "
+        f"{stats['files_ignored_count']} ignorés, {stats['files_errors_count']} erreurs)"
     )
+    print("Répartition par marque :", json.dumps(stats["by_brand"], ensure_ascii=False))
     return 0
 
 

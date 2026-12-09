@@ -10,7 +10,10 @@ import openpyxl
 from PIL import Image
 
 from scripts.commercial_indexer import INDEX_FILENAME, index_commercial_resources
-from scripts.generate_client_proposal import generate_client_proposal
+from scripts.generate_client_proposal import (
+    generate_client_proposal,
+    generate_proposal_from_profile,
+)
 
 
 def _make_synthetic_png(path: Path, color: tuple[int, int, int]) -> Path:
@@ -100,10 +103,76 @@ def test_commercial_indexer_scans_excel_csv_photos_and_ft(tmp_path: Path):
 
     # CSV Novol product + matched photo & FT
     nv300 = by_ref["NV-300"]
-    assert nv300["marque"] == "Novol"
+    assert nv300["marque"] == "Novol / Spectral"
     assert nv300["prix_net_ht"] == 20.4
     assert nv300["photo_path"] == "04_photos_plv_branding/photos_produits/novol_NV-300_packshot.png"
     assert nv300["ft_path"] == "03_catalogues_ft_fds/FT_NV-300.pdf"
+
+
+def test_commercial_indexer_excludes_commissions_and_encours_black_and_indexes_pdfs(tmp_path: Path):
+    root = _build_synthetic_commercial_tree(tmp_path / "commercial")
+
+    # Add strictly excluded confidential directories with Excel files
+    for excl in ("06_tableaux_commissions", "07_tableaux_encours_clients_black"):
+        (root / excl).mkdir(parents=True, exist_ok=True)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Référence", "Désignation", "Prix HT"])
+        ws.append([f"SECRET-{excl}", "Donnée confidentielle", 999.0])
+        wb.save(root / excl / "confidentiel.xlsx")
+
+    # Add supplier PDF catalogue inside 01_tarifs_fournisseurs/Paintcar/
+    (root / "01_tarifs_fournisseurs/Paintcar/Catalogue_Paintcar_2026.pdf").write_bytes(
+        b"%PDF-1.4\n%synthetic catalogue\n"
+    )
+
+    index = index_commercial_resources(root)
+    refs = {p["reference"] for p in index["products"]}
+    assert not any(r.startswith("SECRET-") for r in refs)
+    assert any("06_tableaux_commissions" in msg for msg in index["files_ignored"])
+    assert any("07_tableaux_encours_clients_black" in msg for msg in index["files_ignored"])
+    assert any(
+        c["path"] == "01_tarifs_fournisseurs/Paintcar/Catalogue_Paintcar_2026.pdf"
+        for c in index["catalogues_pdf"]
+    )
+
+
+def test_generate_proposal_from_yaml_profile_with_brand_rules(tmp_path: Path):
+    root = _build_synthetic_commercial_tree(tmp_path / "commercial")
+    # Add a Starchem product in 01_tarifs_fournisseurs/starchem/
+    (root / "01_tarifs_fournisseurs/starchem").mkdir(parents=True, exist_ok=True)
+    (root / "01_tarifs_fournisseurs/starchem/tarif_starchem.csv").write_text(
+        "Ref;Designation;Prix HT\nST-10;Tampons Essuyage;12,00\n",
+        encoding="utf-8",
+    )
+
+    profile = root / "05_propositions_clients/Carrosserie_Clinic_Auto/selection_clinic_auto.yaml"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text(
+        "client_name: Carrosserie Clinic Auto\n"
+        "proposal_title: Proposition Clinic Auto\n"
+        "brand_rules:\n"
+        "  Paintcar: {mode: discount, discount_pct: 50}\n"
+        "  Novol / Spectral: {mode: discount, discount_pct: 30}\n"
+        "  Starchem: {mode: net, discount_pct: 0, label: 'Prix Net'}\n"
+        "selected_items:\n"
+        "  - {reference: PC-100, quantite: 1}\n"
+        "  - {reference: NV-300, quantite: 1}\n"
+        "  - {reference: ST-10, quantite: 2}\n",
+        encoding="utf-8",
+    )
+
+    res = generate_proposal_from_profile(
+        profile, commercial_root=root, issue_date=datetime(2026, 12, 9)
+    )
+    assert res["products_count"] == 3
+    # PC-100: 85 * 0.5 = 42.50 | NV-300: 24 * 0.7 = 16.80 | ST-10: 12 * 2 = 24.00 => 83.30
+    assert res["total_ht"] == 83.3
+    html_text = Path(res["html_path"]).read_text(encoding="utf-8")
+    assert "-50 %" in html_text
+    assert "-30 %" in html_text
+    assert "Prix Net" in html_text
+    assert Path(res["pdf_path"]).read_bytes().startswith(b"%PDF-")
 
 
 def test_generate_client_proposal_produces_branded_html_and_valid_pdf(tmp_path: Path):
