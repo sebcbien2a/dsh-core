@@ -649,29 +649,56 @@ def _render_pdf_reportlab(
 
 PLAQUETTE_FAMILIES: tuple[str, ...] = (
     "Apprêts & Vernis",
-    "Mastic & Dégraissant",
-    "Aérosols & Antigravillons",
+    "Mastic, Dégraissant & Colle",
+    "Aérosols d'Apprêt",
+    "Antigravillons, Aérosols Noir & Structurant",
     "Masques & Abrasifs",
     "Godets & Masquage",
 )
 
+# Logical 4-page A4 distribution (zero card split across pages)
+PLAQUETTE_PAGE_GROUPS_4: tuple[tuple[str, ...], ...] = (
+    ("Apprêts & Vernis",),
+    ("Mastic, Dégraissant & Colle", "Aérosols d'Apprêt"),
+    ("Antigravillons, Aérosols Noir & Structurant", "Masques & Abrasifs"),
+    ("Godets & Masquage",),
+)
+
+
+def _open_rgb_on_white(image_path: Path, max_size: tuple[int, int] = (240, 240)):
+    """Load an image and composite any alpha transparency onto a crisp white background."""
+    from PIL import Image as PILImage
+
+    with PILImage.open(image_path) as im:
+        im_copy = im.copy()
+        im_copy.thumbnail(max_size)
+        if im_copy.mode in ("RGBA", "LA") or (im_copy.mode == "P" and "transparency" in im_copy.info):
+            rgba = im_copy.convert("RGBA")
+            bg = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return PILImage.alpha_composite(bg, rgba).convert("RGB")
+        return im_copy.convert("RGB")
+
 
 def classify_plaquette_family(type_label: str, designation: str = "") -> str:
-    """Map a product type/designation into one of the 5 PLV plaquette families."""
+    """Map a product type/designation into one of the structured PLV plaquette families."""
     blob = _fold(f"{type_label} {designation}")
+    if any(k in blob for k in ("bombe appret", "aerosol", "spray")) and any(
+        k in blob for k in ("appret", "primaire", "355", "34402")
+    ):
+        return "Aérosols d'Apprêt"
     if any(k in blob for k in ("appret", "vernis", "garnissant", "efficlear", "sublime", "clear", "primer")) and not any(
         k in blob for k in ("bombe", "aerosol", "spray")
     ):
         return "Apprêts & Vernis"
     if any(k in blob for k in ("mastic", "degraissant", "desengrasante", "colle", "global soft", "50-400")):
-        return "Mastic & Dégraissant"
+        return "Mastic, Dégraissant & Colle"
     if any(k in blob for k in ("bombe", "aerosol", "spray", "antigravillon", "gravit", "structurant")):
-        return "Aérosols & Antigravillons"
+        return "Antigravillons, Aérosols Noir & Structurant"
     if any(k in blob for k in ("masque", "poussiere", "twinresp", "padm", "disque", "csd", "scd-1", "abrasif")):
         return "Masques & Abrasifs"
     if any(k in blob for k in ("cup", "ppcup", "godet", "tirot", "paintape", "film", "paintplast", "masquage")):
         return "Godets & Masquage"
-    return "Mastic & Dégraissant"
+    return "Mastic, Dégraissant & Colle"
 
 
 def render_plaquette_html(
@@ -683,18 +710,19 @@ def render_plaquette_html(
     logo_path: Optional[Path] = None,
     client_contact: str = "",
     conditions: Optional[Sequence[str]] = None,
+    target_pages: int = 4,
     issue_date: Optional[datetime] = None,
 ) -> str:
-    """Render an illustrated PLV-style commercial brochure (HTML, A4 print-ready)."""
+    """Render an airy 4-page illustrated PLV commercial brochure (HTML, A4 print-ready)."""
     now = issue_date or datetime.now()
     valid_until = now + timedelta(days=30)
     conds = list(conditions or DEFAULT_CONDITIONS)
 
     logo_html = _default_apd_svg_logo()
     if logo_path is not None:
-        uri = _image_to_data_uri(logo_path, max_size=(240, 74))
+        uri = _image_to_data_uri(logo_path, max_size=(260, 84))
         if uri:
-            logo_html = f'<img src="{uri}" alt="Logo APD" style="max-height:58px;max-width:210px;object-fit:contain;" />'
+            logo_html = f'<img src="{uri}" alt="Logo APD" style="max-height:66px;max-width:230px;object-fit:contain;" />'
 
     grouped: dict[str, list[dict[str, Any]]] = {fam: [] for fam in PLAQUETTE_FAMILIES}
     for p in products:
@@ -703,15 +731,18 @@ def render_plaquette_html(
         )
         grouped.setdefault(fam, []).append(p)
 
-    sections_html: list[str] = []
-    for fam, items in grouped.items():
-        if not items:
-            continue
+    page_groups = (
+        PLAQUETTE_PAGE_GROUPS_4
+        if target_pages >= 4
+        else (tuple(grouped.keys()),)
+    )
+
+    def _render_section(fam: str, items: list[dict[str, Any]]) -> str:
         cards: list[str] = []
         for p in items:
             photo_html = '<div class="p-thumb-empty">Visuel à venir</div>'
             if p.get("photo_path"):
-                uri = _image_to_data_uri(commercial_root / p["photo_path"], max_size=(180, 180))
+                uri = _image_to_data_uri(commercial_root / p["photo_path"], max_size=(240, 240))
                 if uri:
                     photo_html = f'<img class="p-thumb" src="{uri}" alt="{html.escape(str(p.get("designation", "")))}" />'
 
@@ -753,7 +784,7 @@ def render_plaquette_html(
                 '</div>'
             )
 
-        sections_html.append(
+        return (
             '<section class="fam-section">'
             f'  <div class="fam-header"><span>{html.escape(fam)}</span>'
             f'  <span class="fam-count">{len(items)} produit(s)</span></div>'
@@ -764,120 +795,149 @@ def render_plaquette_html(
     cond_items = "".join(f"<li>{html.escape(c)}</li>" for c in conds)
     contact_line = f' • Contact : {html.escape(client_contact)}' if client_contact else ""
 
+    active_pages: list[list[str]] = []
+    for fam_tuple in page_groups:
+        blocks = [_render_section(f, grouped[f]) for f in fam_tuple if grouped.get(f)]
+        if blocks:
+            active_pages.append(blocks)
+    if not active_pages:
+        active_pages = [[]]
+
+    total_p = len(active_pages)
+    pages_html: list[str] = []
+    for idx, blocks in enumerate(active_pages, 1):
+        hero_block = ""
+        if idx == 1:
+            hero_block = (
+                '<div class="hero">'
+                '  <div class="hero-left">'
+                f'    {logo_html}'
+                f'    <h1>{APD_BRAND["company_name"]}</h1>'
+                f'    <div class="tag">{APD_BRAND["tagline"]} • SIRET {APD_BRAND["siret"]} • TVA {APD_BRAND["vat_number"]}</div>'
+                '  </div>'
+                '  <div class="hero-right">'
+                f'    <div class="kicker">{html.escape(proposal_title)}</div>'
+                f'    <div class="client">{html.escape(client_name)}</div>'
+                f'    <div class="meta">Émise le {now.strftime("%d/%m/%Y")} • Valable jusqu\'au {valid_until.strftime("%d/%m/%Y")}{contact_line}</div>'
+                '  </div>'
+                '</div>'
+            )
+        cond_block = ""
+        if idx == total_p:
+            cond_block = (
+                '<div class="conditions">'
+                '  <h3>Conditions Commerciales</h3>'
+                f'  <ul>{cond_items}</ul>'
+                '</div>'
+            )
+        pages_html.append(
+            f'<div class="sheet print-page">'
+            f'  {hero_block}'
+            f'  {"".join(blocks)}'
+            f'  {cond_block}'
+            f'  <footer>'
+            f'    <span>{APD_BRAND["company_name"]} — SIREN {APD_BRAND["siren"]} — TVA {APD_BRAND["vat_number"]}</span>'
+            f'    <strong>Page {idx} / {total_p}</strong>'
+            f'  </footer>'
+            f'</div>'
+        )
+
     return f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
 <meta charset="utf-8" />
 <title>{html.escape(proposal_title)} — {html.escape(client_name)}</title>
 <style>
-  @page {{ size: A4; margin: 11mm; }}
+  @page {{ size: A4; margin: 12mm; }}
   * {{ box-sizing: border-box; }}
   body {{
     font-family: "Segoe UI", Arial, sans-serif; color: {APD_BRAND['text_hex']};
-    margin: 0; padding: 18px; background: #F8FAFC; font-size: 12.5px; line-height: 1.4;
+    margin: 0; padding: 20px; background: #E2E8F0; font-size: 13.5px; line-height: 1.45;
   }}
   .sheet {{
-    max-width: 960px; margin: 0 auto; background: #FFFFFF;
-    padding: 20px 22px; border-radius: 10px; box-shadow: 0 2px 12px rgba(15,42,74,.08);
+    max-width: 980px; margin: 0 auto 24px; background: #FFFFFF;
+    padding: 24px 26px; border-radius: 10px; box-shadow: 0 3px 14px rgba(15,42,74,.10);
+  }}
+  @media print {{
+    body {{ background: #FFFFFF; padding: 0; }}
+    .sheet {{ box-shadow: none; margin: 0; padding: 0; max-width: none; border-radius: 0; }}
+    .print-page {{ page-break-after: always; }}
+    .print-page:last-child {{ page-break-after: auto; }}
   }}
   .hero {{
-    display: flex; justify-content: space-between; align-items: center; gap: 16px;
-    border-bottom: 4px solid {APD_BRAND['primary_hex']}; padding-bottom: 14px; margin-bottom: 14px;
+    display: flex; justify-content: space-between; align-items: center; gap: 18px;
+    border-bottom: 4px solid {APD_BRAND['primary_hex']}; padding-bottom: 16px; margin-bottom: 20px;
   }}
-  .hero-left h1 {{ margin: 6px 0 2px; font-size: 16px; color: {APD_BRAND['primary_hex']}; letter-spacing: .2px; }}
-  .hero-left .tag {{ font-size: 11px; color: {APD_BRAND['muted_hex']}; }}
+  .hero-left h1 {{ margin: 8px 0 3px; font-size: 18px; color: {APD_BRAND['primary_hex']}; letter-spacing: .2px; }}
+  .hero-left .tag {{ font-size: 11.5px; color: {APD_BRAND['muted_hex']}; }}
   .hero-right {{
     background: linear-gradient(135deg, {APD_BRAND['primary_hex']}, #1E3A5F);
-    color: #FFFFFF; padding: 12px 16px; border-radius: 8px; text-align: right; min-width: 280px;
+    color: #FFFFFF; padding: 14px 18px; border-radius: 8px; text-align: right; min-width: 300px;
   }}
-  .hero-right .kicker {{ font-size: 10px; text-transform: uppercase; letter-spacing: .8px; color: #7DD3FC; }}
-  .hero-right .client {{ font-size: 16px; font-weight: 700; margin: 2px 0; }}
-  .hero-right .meta {{ font-size: 11px; opacity: .9; }}
-  .fam-section {{ margin-bottom: 16px; page-break-inside: avoid; }}
+  .hero-right .kicker {{ font-size: 10.5px; text-transform: uppercase; letter-spacing: .9px; color: #7DD3FC; font-weight: 700; }}
+  .hero-right .client {{ font-size: 18px; font-weight: 800; margin: 4px 0; }}
+  .hero-right .meta {{ font-size: 11.5px; opacity: .92; }}
+  .fam-section {{ margin-bottom: 20px; }}
   .fam-header {{
-    background: {APD_BRAND['primary_hex']}; color: #FFFFFF; padding: 7px 12px;
-    border-left: 5px solid {APD_BRAND['accent_hex']}; border-radius: 6px;
+    background: {APD_BRAND['primary_hex']}; color: #FFFFFF; padding: 9px 14px;
+    border-left: 6px solid {APD_BRAND['accent_hex']}; border-radius: 6px;
     display: flex; justify-content: space-between; align-items: center;
-    font-weight: 700; font-size: 13px; text-transform: uppercase; letter-spacing: .4px;
-    margin-bottom: 10px;
+    font-weight: 800; font-size: 14.5px; text-transform: uppercase; letter-spacing: .4px;
+    margin-bottom: 12px;
   }}
-  .fam-count {{ font-size: 11px; font-weight: 600; color: #BAE6FD; text-transform: none; }}
-  .cards-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
+  .fam-count {{ font-size: 12px; font-weight: 600; color: #BAE6FD; text-transform: none; }}
+  .cards-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }}
   .p-card {{
-    display: flex; gap: 10px; border: 1px solid {APD_BRAND['border_hex']};
-    border-radius: 8px; padding: 9px 10px; background: #FFFFFF;
+    display: flex; gap: 13px; border: 1.2px solid {APD_BRAND['border_hex']};
+    border-radius: 9px; padding: 12px 13px; background: #FFFFFF;
     align-items: center; break-inside: avoid;
   }}
   .p-media {{
-    width: 82px; height: 82px; flex: 0 0 82px; display: flex; align-items: center;
-    justify-content: center; border: 1px solid #E2E8F0; border-radius: 6px; background: #FFFFFF; padding: 3px;
+    width: 108px; height: 108px; flex: 0 0 108px; display: flex; align-items: center;
+    justify-content: center; border: 1px solid #E2E8F0; border-radius: 7px; background: #FFFFFF; padding: 4px;
   }}
-  .p-thumb {{ max-width: 76px; max-height: 76px; object-fit: contain; }}
-  .p-thumb-empty {{ font-size: 9.5px; color: #94A3B8; text-align: center; }}
-  .p-body {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }}
+  .p-thumb {{ max-width: 100px; max-height: 100px; object-fit: contain; }}
+  .p-thumb-empty {{ font-size: 10px; color: #94A3B8; text-align: center; }}
+  .p-body {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }}
   .p-top {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
   .p-brand {{
-    font-size: 10px; font-weight: 700; color: #FFFFFF; background: {APD_BRAND['accent_hex']};
-    padding: 1.5px 6px; border-radius: 4px; letter-spacing: .3px;
+    font-size: 10.5px; font-weight: 800; color: #FFFFFF; background: {APD_BRAND['accent_hex']};
+    padding: 2px 7px; border-radius: 4px; letter-spacing: .3px;
   }}
-  .p-ref {{ font-size: 10px; font-family: Consolas, monospace; color: {APD_BRAND['muted_hex']}; font-weight: 600; }}
-  .p-name {{ font-weight: 700; font-size: 12.2px; color: {APD_BRAND['primary_hex']}; line-height: 1.25; }}
-  .p-cond {{ font-size: 10.8px; color: {APD_BRAND['muted_hex']}; }}
+  .p-ref {{ font-size: 10.5px; font-family: Consolas, monospace; color: {APD_BRAND['muted_hex']}; font-weight: 700; }}
+  .p-name {{ font-weight: 800; font-size: 13.8px; color: {APD_BRAND['primary_hex']}; line-height: 1.25; }}
+  .p-cond {{ font-size: 11.8px; color: {APD_BRAND['muted_hex']}; }}
   .p-price-row {{
-    margin-top: 4px; padding-top: 5px; border-top: 1px dashed #E2E8F0;
-    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    margin-top: 6px; padding-top: 6px; border-top: 1px dashed #CBD5E1;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
   }}
   .badge-disc {{
-    background: #16A34A; color: #FFFFFF; font-weight: 800; font-size: 10.5px;
-    padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+    background: #16A34A; color: #FFFFFF; font-weight: 800; font-size: 11.5px;
+    padding: 3px 9px; border-radius: 999px; white-space: nowrap;
   }}
   .badge-net {{
-    background: #0F2A4A; color: #E0F2FE; font-weight: 700; font-size: 10px;
-    padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+    background: #0F2A4A; color: #E0F2FE; font-weight: 800; font-size: 10.8px;
+    padding: 3px 9px; border-radius: 999px; white-space: nowrap;
   }}
   .p-prices {{ text-align: right; display: flex; flex-direction: column; align-items: flex-end; }}
-  .price-old {{ font-size: 10.5px; color: #94A3B8; text-decoration: line-through; }}
-  .price-net {{ font-size: 14.5px; font-weight: 800; color: {APD_BRAND['primary_hex']}; white-space: nowrap; }}
-  .ht-unit {{ font-size: 10px; font-weight: 600; color: {APD_BRAND['muted_hex']}; }}
-  .price-tbd {{ font-size: 11px; color: #B45309; font-weight: 700; }}
+  .price-old {{ font-size: 11.5px; color: #94A3B8; text-decoration: line-through; }}
+  .price-net {{ font-size: 17px; font-weight: 800; color: {APD_BRAND['primary_hex']}; white-space: nowrap; }}
+  .ht-unit {{ font-size: 11px; font-weight: 600; color: {APD_BRAND['muted_hex']}; }}
+  .price-tbd {{ font-size: 12px; color: #B45309; font-weight: 700; }}
   .conditions {{
-    margin-top: 14px; background: {APD_BRAND['surface_hex']}; border: 1px solid {APD_BRAND['border_hex']};
-    border-radius: 8px; padding: 11px 15px;
+    margin-top: 16px; background: {APD_BRAND['surface_hex']}; border: 1px solid {APD_BRAND['border_hex']};
+    border-radius: 8px; padding: 13px 16px;
   }}
-  .conditions h3 {{ margin: 0 0 5px; font-size: 11.5px; color: {APD_BRAND['primary_hex']}; text-transform: uppercase; }}
-  .conditions ul {{ margin: 0; padding-left: 16px; font-size: 11px; color: {APD_BRAND['muted_hex']}; }}
+  .conditions h3 {{ margin: 0 0 6px; font-size: 12.5px; color: {APD_BRAND['primary_hex']}; text-transform: uppercase; }}
+  .conditions ul {{ margin: 0; padding-left: 18px; font-size: 11.8px; color: {APD_BRAND['muted_hex']}; }}
   footer {{
-    margin-top: 14px; text-align: center; font-size: 10px; color: #64748B;
+    margin-top: 16px; display: flex; justify-content: space-between; font-size: 10.5px; color: #64748B;
     border-top: 1px solid {APD_BRAND['border_hex']}; padding-top: 8px;
   }}
 </style>
 </head>
 <body>
-<div class="sheet">
-  <div class="hero">
-    <div class="hero-left">
-      {logo_html}
-      <h1>{APD_BRAND['company_name']}</h1>
-      <div class="tag">{APD_BRAND['tagline']} • SIRET {APD_BRAND['siret']} • TVA {APD_BRAND['vat_number']}</div>
-    </div>
-    <div class="hero-right">
-      <div class="kicker">{html.escape(proposal_title)}</div>
-      <div class="client">{html.escape(client_name)}</div>
-      <div class="meta">Émise le {now.strftime('%d/%m/%Y')} • Valable jusqu'au {valid_until.strftime('%d/%m/%Y')}{contact_line}</div>
-    </div>
-  </div>
-
-  {"".join(sections_html)}
-
-  <div class="conditions">
-    <h3>Conditions Commerciales</h3>
-    <ul>{cond_items}</ul>
-  </div>
-
-  <footer>
-    {APD_BRAND['company_name']} — SIREN {APD_BRAND['siren']} — TVA Intracom. {APD_BRAND['vat_number']} — Offre tarifaire HT illustrée ({len(products)} références)
-  </footer>
-</div>
+{"".join(pages_html)}
 </body>
 </html>
 """
@@ -893,9 +953,10 @@ def _render_plaquette_pdf_reportlab(
     logo_path: Optional[Path] = None,
     client_contact: str = "",
     conditions: Optional[Sequence[str]] = None,
+    target_pages: int = 4,
     issue_date: Optional[datetime] = None,
 ) -> None:
-    """Render an illustrated 2-column PLV plaquette PDF via ReportLab + Pillow."""
+    """Render an airy 4-page A4 illustrated 2-column PLV plaquette PDF via ReportLab + Pillow."""
     from PIL import Image as PILImage
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
@@ -903,7 +964,7 @@ def _render_plaquette_pdf_reportlab(
     from reportlab.lib.units import mm
     from reportlab.platypus import (
         Image as RLImage,
-        KeepTogether,
+        PageBreak,
         Paragraph,
         SimpleDocTemplate,
         Spacer,
@@ -917,70 +978,18 @@ def _render_plaquette_pdf_reportlab(
 
     primary = colors.HexColor(APD_BRAND["primary_hex"])
     accent = colors.HexColor(APD_BRAND["accent_hex"])
-    surface = colors.HexColor(APD_BRAND["surface_hex"])
     border = colors.HexColor(APD_BRAND["border_hex"])
     muted = colors.HexColor(APD_BRAND["muted_hex"])
-    green = colors.HexColor("#16A34A")
+    surface = colors.HexColor(APD_BRAND["surface_hex"])
 
     styles = getSampleStyleSheet()
-    s_title = ParagraphStyle("PlTitle", parent=styles["Heading2"], textColor=primary, fontSize=12.5, leading=15, spaceAfter=1)
-    s_small = ParagraphStyle("PlSmall", parent=styles["Normal"], textColor=muted, fontSize=7.8, leading=10)
-    s_hero_r = ParagraphStyle("PlHeroR", parent=styles["Normal"], textColor=colors.white, fontSize=8.5, leading=12, alignment=2)
-    s_fam = ParagraphStyle("PlFam", parent=styles["Normal"], fontName="Helvetica-Bold", textColor=colors.white, fontSize=9.5, leading=12)
-    s_card = ParagraphStyle("PlCard", parent=styles["Normal"], fontSize=8, leading=10.2, textColor=colors.HexColor("#0F172A"))
-    s_price = ParagraphStyle("PlPrice", parent=styles["Normal"], fontSize=9, leading=11.5, alignment=2, textColor=primary)
-    s_cond_h = ParagraphStyle("PlCondH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, textColor=primary)
-
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    doc = SimpleDocTemplate(
-        str(pdf_path),
-        pagesize=A4,
-        leftMargin=11 * mm,
-        rightMargin=11 * mm,
-        topMargin=11 * mm,
-        bottomMargin=11 * mm,
-        title=f"{proposal_title} - {client_name}",
-        author=APD_BRAND["company_name"],
-    )
-
-    story: list[Any] = []
-
-    # Hero banner
-    left_flow: list[Any] = []
-    if logo_path is not None and logo_path.exists() and logo_path.suffix.lower() != ".svg":
-        try:
-            with PILImage.open(logo_path) as im:
-                w, h = im.size
-                scale = min((42 * mm) / max(w, 1), (15 * mm) / max(h, 1))
-                left_flow.append(RLImage(str(logo_path), width=w * scale, height=h * scale))
-        except Exception:
-            pass
-    left_flow.append(Paragraph(f"<b>{html.escape(APD_BRAND['company_name'])}</b>", s_title))
-    left_flow.append(Paragraph(f"{html.escape(APD_BRAND['tagline'])} • TVA {APD_BRAND['vat_number']}", s_small))
-
-    contact_br = f"<br/>Contact : {html.escape(client_contact)}" if client_contact else ""
-    right_p = Paragraph(
-        f"<font color='#7DD3FC' size='7.5'><b>{html.escape(proposal_title.upper())}</b></font><br/>"
-        f"<font size='11'><b>{html.escape(client_name)}</b></font><br/>"
-        f"Date : {now.strftime('%d/%m/%Y')} • Validité : {valid_until.strftime('%d/%m/%Y')}{contact_br}",
-        s_hero_r,
-    )
-    hero_tbl = Table([[left_flow, right_p]], colWidths=[112 * mm, 76 * mm])
-    hero_tbl.setStyle(
-        TableStyle(
-            [
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("BACKGROUND", (1, 0), (1, 0), primary),
-                ("LEFTPADDING", (1, 0), (1, 0), 9),
-                ("RIGHTPADDING", (1, 0), (1, 0), 9),
-                ("TOPPADDING", (1, 0), (1, 0), 7),
-                ("BOTTOMPADDING", (1, 0), (1, 0), 7),
-                ("LINEBELOW", (0, 0), (-1, 0), 2.0, primary),
-            ]
-        )
-    )
-    story.append(hero_tbl)
-    story.append(Spacer(1, 4.5 * mm))
+    s_title = ParagraphStyle("PlTitle", parent=styles["Heading2"], textColor=primary, fontSize=14, leading=17, spaceAfter=2)
+    s_small = ParagraphStyle("PlSmall", parent=styles["Normal"], textColor=muted, fontSize=8.8, leading=11.8)
+    s_hero_r = ParagraphStyle("PlHeroR", parent=styles["Normal"], textColor=colors.white, fontSize=9.2, leading=13.5, alignment=2)
+    s_fam = ParagraphStyle("PlFam", parent=styles["Normal"], fontName="Helvetica-Bold", textColor=colors.white, fontSize=11, leading=14)
+    s_card_lg = ParagraphStyle("PlCardLg", parent=styles["Normal"], fontSize=9.4, leading=12.4, textColor=colors.HexColor("#0F172A"))
+    s_card_md = ParagraphStyle("PlCardMd", parent=styles["Normal"], fontSize=8.6, leading=11.0, textColor=colors.HexColor("#0F172A"))
+    s_cond_h = ParagraphStyle("PlCondH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, textColor=primary)
 
     grouped: dict[str, list[dict[str, Any]]] = {fam: [] for fam in PLAQUETTE_FAMILIES}
     for p in products:
@@ -989,30 +998,79 @@ def _render_plaquette_pdf_reportlab(
         )
         grouped.setdefault(fam, []).append(p)
 
-    def _build_card(p: dict[str, Any]) -> Table:
-        thumb: Any = Paragraph("<font color='#94A3B8' size='6.8'>Visuel<br/>à venir</font>", s_small)
+    page_groups = (
+        PLAQUETTE_PAGE_GROUPS_4
+        if target_pages >= 4
+        else (tuple(grouped.keys()),)
+    )
+    active_page_groups = [
+        [fam for fam in fam_tuple if grouped.get(fam)]
+        for fam_tuple in page_groups
+        if any(grouped.get(fam) for fam in fam_tuple)
+    ]
+    total_pages_expected = max(len(active_page_groups), 1)
+
+    def _draw_footer(canvas_obj, doc_obj) -> None:
+        canvas_obj.saveState()
+        w, _h = A4
+        canvas_obj.setStrokeColor(border)
+        canvas_obj.setLineWidth(0.6)
+        canvas_obj.line(12 * mm, 12 * mm, w - 12 * mm, 12 * mm)
+        canvas_obj.setFont("Helvetica", 8)
+        canvas_obj.setFillColor(muted)
+        canvas_obj.drawString(
+            12 * mm,
+            8 * mm,
+            f"{APD_BRAND['company_name']} — SIREN {APD_BRAND['siren']} — TVA {APD_BRAND['vat_number']}",
+        )
+        canvas_obj.setFont("Helvetica-Bold", 8.5)
+        canvas_obj.setFillColor(primary)
+        canvas_obj.drawRightString(w - 12 * mm, 8 * mm, f"Page {doc_obj.page} / {total_pages_expected}")
+        canvas_obj.restoreState()
+
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = SimpleDocTemplate(
+        str(pdf_path),
+        pagesize=A4,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=12 * mm,
+        bottomMargin=16 * mm,
+        title=f"{proposal_title} - {client_name}",
+        author=APD_BRAND["company_name"],
+    )
+
+    def _build_card(p: dict[str, Any], *, compact: bool = False) -> Table:
+        img_box_mm = 25 if compact else 32
+        col_img_mm = 28 if compact else 35
+        col_txt_mm = 91 - col_img_mm
+        card_style = s_card_md if compact else s_card_lg
+        pad_v = 4.5 if compact else 7.5
+        price_sz = "10.5" if compact else "12"
+        brand_sz = "7.8" if compact else "8.5"
+        cond_sz = "7.6" if compact else "8.3"
+
+        thumb: Any = Paragraph("<font color='#94A3B8' size='7.5'>Visuel<br/>à venir</font>", s_small)
         if p.get("photo_path"):
             img_file = commercial_root / p["photo_path"]
             if img_file.exists() and img_file.suffix.lower() != ".svg":
                 try:
-                    with PILImage.open(img_file) as im:
-                        im_rgb = im.convert("RGB")
-                        im_rgb.thumbnail((180, 180))
-                        w, h = im_rgb.size
-                        scale = min((19 * mm) / max(w, 1), (19 * mm) / max(h, 1))
-                        buf = io.BytesIO()
-                        im_rgb.save(buf, format="PNG")
-                        buf.seek(0)
-                        thumb = RLImage(buf, width=w * scale, height=h * scale)
+                    im_rgb = _open_rgb_on_white(img_file, max_size=(260, 260))
+                    w_px, h_px = im_rgb.size
+                    scale = min((img_box_mm * mm) / max(w_px, 1), (img_box_mm * mm) / max(h_px, 1))
+                    buf = io.BytesIO()
+                    im_rgb.save(buf, format="PNG")
+                    buf.seek(0)
+                    thumb = RLImage(buf, width=w_px * scale, height=h_px * scale)
                 except Exception:
                     pass
 
         marque = html.escape(str(p.get("marque", "")).upper())
         ref = html.escape(str(p.get("reference", "")).strip())
-        ref_part = f" <font color='#475569' size='7'>• Réf. {ref}</font>" if ref else ""
+        ref_part = f" <font color='#475569' size='{cond_sz}'>• Réf. {ref}</font>" if ref else ""
         desig = html.escape(str(p.get("designation", "")))
         cond = html.escape(str(p.get("conditionnement", "")).strip())
-        cond_part = f"<br/><font color='#475569' size='7.2'>{cond}</font>" if cond else ""
+        cond_part = f"<br/><font color='#475569' size='{cond_sz}'>{cond}</font>" if cond else ""
 
         rem_label = str(p.get("remise_label") or "PRIX NET")
         is_disc = rem_label.startswith("-")
@@ -1021,82 +1079,157 @@ def _render_plaquette_pdf_reportlab(
 
         old_part = ""
         if is_disc and p.get("prix_ht") is not None:
-            old_part = f"<font color='#94A3B8' size='7.5'><strike>{_fmt_eur(p.get('prix_ht'))} HT</strike></font>  "
+            old_part = f"<font color='#94A3B8' size='8.5'><strike>{_fmt_eur(p.get('prix_ht'))} HT</strike></font>  "
         net_part = (
-            f"<b>{_fmt_eur(p.get('prix_propose_ht'))} HT</b>"
+            f"<font size='{price_sz}' color='#0F2A4A'><b>{_fmt_eur(p.get('prix_propose_ht'))} HT</b></font>"
             if p.get("prix_propose_ht") is not None
             else "<font color='#B45309'><b>Tarif à confirmer</b></font>"
         )
 
         body_p = Paragraph(
-            f"<font color='#0088B8' size='7.2'><b>{marque}</b></font>{ref_part}<br/>"
+            f"<font color='#0088B8' size='{brand_sz}'><b>{marque}</b></font>{ref_part}<br/>"
             f"<b>{desig}</b>{cond_part}<br/>"
-            f"<font color='{badge_color}' size='7.5'><b>[{badge_txt}]</b></font>  {old_part}{net_part}",
-            s_card,
+            f"<font color='{badge_color}' size='{brand_sz}'><b>[{badge_txt}]</b></font>  {old_part}{net_part}",
+            card_style,
         )
 
-        card = Table([[thumb, body_p]], colWidths=[22 * mm, 69 * mm])
+        card = Table([[thumb, body_p]], colWidths=[col_img_mm * mm, col_txt_mm * mm])
         card.setStyle(
             TableStyle(
                 [
-                    ("BOX", (0, 0), (-1, -1), 0.5, border),
+                    ("BOX", (0, 0), (-1, -1), 0.7, border),
                     ("BACKGROUND", (0, 0), (-1, -1), colors.white),
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                     ("ALIGN", (0, 0), (0, 0), "CENTER"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                    ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
                 ]
             )
         )
         return card
 
-    for fam, items in grouped.items():
-        if not items:
-            continue
-        fam_bar = Table(
-            [[Paragraph(f"{html.escape(fam.upper())}  <font color='#BAE6FD' size='7.5'>({len(items)} produit(s))</font>", s_fam)]],
-            colWidths=[188 * mm],
-        )
-        fam_bar.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, -1), primary),
-                    ("LINEBEFORE", (0, 0), (0, -1), 3.0, accent),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 7),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ]
+    story: list[Any] = []
+
+    for page_idx, fams_on_page in enumerate(active_page_groups):
+        if page_idx > 0:
+            story.append(PageBreak())
+
+        # Page 1 Hero Banner
+        if page_idx == 0:
+            left_flow: list[Any] = []
+            if logo_path is not None and logo_path.exists() and logo_path.suffix.lower() != ".svg":
+                try:
+                    with PILImage.open(logo_path) as im:
+                        w_px, h_px = im.size
+                        scale = min((48 * mm) / max(w_px, 1), (18 * mm) / max(h_px, 1))
+                        left_flow.append(RLImage(str(logo_path), width=w_px * scale, height=h_px * scale))
+                except Exception:
+                    pass
+            left_flow.append(Paragraph(f"<b>{html.escape(APD_BRAND['company_name'])}</b>", s_title))
+            left_flow.append(
+                Paragraph(f"{html.escape(APD_BRAND['tagline'])} • TVA {APD_BRAND['vat_number']}", s_small)
             )
-        )
 
-        grid_rows: list[list[Any]] = []
-        for i in range(0, len(items), 2):
-            c1 = _build_card(items[i])
-            c2 = _build_card(items[i + 1]) if i + 1 < len(items) else ""
-            grid_rows.append([c1, c2])
-
-        grid_tbl = Table(grid_rows, colWidths=[94 * mm, 94 * mm])
-        grid_tbl.setStyle(
-            TableStyle(
-                [
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 1.5),
-                    ("TOPPADDING", (0, 0), (-1, -1), 2),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                ]
+            contact_br = f"<br/>Contact : {html.escape(client_contact)}" if client_contact else ""
+            right_p = Paragraph(
+                f"<font color='#7DD3FC' size='8.5'><b>{html.escape(proposal_title.upper())}</b></font><br/>"
+                f"<font size='12.5'><b>{html.escape(client_name)}</b></font><br/>"
+                f"Date : {now.strftime('%d/%m/%Y')} • Validité : {valid_until.strftime('%d/%m/%Y')}{contact_br}",
+                s_hero_r,
             )
-        )
-        story.append(KeepTogether([fam_bar, Spacer(1, 1.5 * mm), grid_tbl, Spacer(1, 3.5 * mm)]))
+            hero_tbl = Table([[left_flow, right_p]], colWidths=[108 * mm, 78 * mm])
+            hero_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("BACKGROUND", (1, 0), (1, 0), primary),
+                        ("LEFTPADDING", (1, 0), (1, 0), 10),
+                        ("RIGHTPADDING", (1, 0), (1, 0), 10),
+                        ("TOPPADDING", (1, 0), (1, 0), 9),
+                        ("BOTTOMPADDING", (1, 0), (1, 0), 9),
+                        ("LINEBELOW", (0, 0), (-1, 0), 2.5, primary),
+                    ]
+                )
+            )
+            story.append(hero_tbl)
+            story.append(Spacer(1, 7 * mm))
 
-    story.append(Paragraph("CONDITIONS COMMERCIALES", s_cond_h))
-    story.append(Spacer(1, 1.5 * mm))
-    for cond in conds:
-        story.append(Paragraph(f"• {html.escape(cond)}", s_small))
+        page_item_count = sum(len(grouped[f]) for f in fams_on_page)
+        use_compact = page_item_count >= 7
 
-    doc.build(story)
+        for fam_i, fam in enumerate(fams_on_page):
+            items = grouped[fam]
+            fam_bar = Table(
+                [
+                    [
+                        Paragraph(
+                            f"{html.escape(fam.upper())}  <font color='#BAE6FD' size='8.5'>({len(items)} produit(s))</font>",
+                            s_fam,
+                        )
+                    ]
+                ],
+                colWidths=[186 * mm],
+            )
+            fam_bar.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), primary),
+                        ("LINEBEFORE", (0, 0), (0, -1), 4.0, accent),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                        ("TOPPADDING", (0, 0), (-1, -1), 5.5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 5.5),
+                    ]
+                )
+            )
+            story.append(fam_bar)
+            story.append(Spacer(1, 2.5 * mm))
+
+            grid_rows: list[list[Any]] = []
+            for i in range(0, len(items), 2):
+                c1 = _build_card(items[i], compact=use_compact)
+                c2 = _build_card(items[i + 1], compact=use_compact) if i + 1 < len(items) else ""
+                grid_rows.append([c1, c2])
+
+            grid_tbl = Table(grid_rows, colWidths=[93 * mm, 93 * mm])
+            grid_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 1.5),
+                        ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+                    ]
+                )
+            )
+            story.append(grid_tbl)
+            if fam_i + 1 < len(fams_on_page):
+                story.append(Spacer(1, 6 * mm))
+
+        # Conditions commerciales on the final page
+        if page_idx == len(active_page_groups) - 1:
+            story.append(Spacer(1, 5 * mm))
+            cond_lines = [Paragraph("CONDITIONS COMMERCIALES", s_cond_h), Spacer(1, 1.5 * mm)]
+            for cond in conds:
+                cond_lines.append(Paragraph(f"• {html.escape(cond)}", s_small))
+            cond_box = Table([[cond_lines]], colWidths=[186 * mm])
+            cond_box.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), surface),
+                        ("BOX", (0, 0), (-1, -1), 0.7, border),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                        ("TOPPADDING", (0, 0), (-1, -1), 6),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ]
+                )
+            )
+            story.append(cond_box)
+
+    doc.build(story, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
 
 
 def _parse_excel_price_or_discount(val: Any) -> tuple[str, Optional[float]]:
@@ -1378,6 +1511,7 @@ def generate_proposal_from_excel(
     proposal_title: str = "Offre Commerciale Illustrée",
     client_contact: str = "",
     layout: str = "plaquette",
+    target_pages: int = 4,
     output_dir: Optional[Path] = None,
     output_stem: Optional[str] = None,
     conditions: Optional[Sequence[str]] = None,
@@ -1455,6 +1589,7 @@ def generate_proposal_from_excel(
             logo_path=logo_path,
             client_contact=client_contact,
             conditions=conditions,
+            target_pages=target_pages,
             issue_date=now,
         )
     else:
@@ -1487,6 +1622,7 @@ def generate_proposal_from_excel(
             logo_path=logo_path,
             client_contact=client_contact,
             conditions=conditions,
+            target_pages=target_pages,
             issue_date=now,
         )
     else:
@@ -1567,6 +1703,7 @@ def generate_client_proposal(
             logo_path=logo_path,
             client_contact=client_contact,
             conditions=conditions,
+            target_pages=target_pages,
             issue_date=now,
         )
     else:
@@ -1600,6 +1737,7 @@ def generate_client_proposal(
             logo_path=logo_path,
             client_contact=client_contact,
             conditions=conditions,
+            target_pages=target_pages,
             issue_date=now,
         )
     else:
@@ -1678,6 +1816,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--profile", type=Path, default=None, help="Chemin d'un profil YAML client.")
     parser.add_argument("--from-excel", type=Path, default=None, help="Excel liste produits client.")
     parser.add_argument("--layout", choices=("table", "plaquette"), default="table", help="Mise en page (table | plaquette).")
+    parser.add_argument("--pages", type=int, default=4, help="Nombre de pages cible en mode plaquette (défaut: 4).")
     parser.add_argument("--client", default="", help="Nom du client destinataire.")
     parser.add_argument("--contact", default="", help="Contact client (optionnel).")
     parser.add_argument("--title", default="Proposition Tarifaire", help="Titre du document.")
@@ -1699,6 +1838,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             proposal_title=args.title,
             client_contact=args.contact,
             layout=args.layout,
+            target_pages=args.pages,
             output_dir=args.output_dir,
             output_stem=args.output_stem,
         )

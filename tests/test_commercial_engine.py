@@ -220,7 +220,8 @@ def test_generate_proposal_from_excel_plaquette_mode(tmp_path: Path):
     html_text = Path(res["html_path"]).read_text(encoding="utf-8")
     assert "Carrosserie Clinic Auto (Chollet)" in html_text
     assert "Apprêts &amp; Vernis" in html_text
-    assert "Mastic &amp; Dégraissant" in html_text
+    assert "Mastic, Dégraissant &amp; Colle" in html_text
+    assert "Page 1 / 2" in html_text
     assert Path(res["pdf_path"]).read_bytes().startswith(b"%PDF-")
 
 
