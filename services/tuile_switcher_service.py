@@ -331,6 +331,7 @@ def resolve_tile_view(
         "tier_label": registry["tiers"][tier]["label"],
         "phase2_comfyui": phase2_comfyui,
         "vram": vram.to_dict(),
+        "moa_architect_topology": registry.get("moa_architect_topology"),
         "main_slots": main_slots,
         "comfyui_suite": comfyui_suite,
         "hermes_auxiliary": {
@@ -370,7 +371,8 @@ def generate_hermes_auxiliary_config(
         policy = alias_policies.get(alias) or {}
         fallbacks = list(policy.get("fallback_chain") or [])
 
-        # In EPYC Local Pur mode, route aux-mid/aux-nano sequentially on resident role-planner
+        # In EPYC Local Pur mode, route aux-mid/aux-nano sequentially on resident role-planner.
+        # NEVER reroute role-aux-compression to Main model (Cloud-mandatory scaledown -> claude-haiku-5.5).
         effective_model = alias
         if machine == "epyc" and tier == "local_pur" and alias in ("role-aux-nano", "role-aux-mid"):
             effective_model = "role-planner"
@@ -391,6 +393,8 @@ def generate_hermes_auxiliary_config(
                 for fb in fallbacks
             ],
         }
+        if policy.get("context_length"):
+            entry["context_length"] = int(policy["context_length"])
         if not policy.get("thinking", False):
             entry["extra_body"] = {"reasoning_effort": "none"}
         auxiliary_map[slot_name] = entry

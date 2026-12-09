@@ -46,6 +46,7 @@ REQUIRED_ROLE_ALIASES: tuple[str, ...] = (
 REQUIRED_AUX_ALIASES: tuple[str, ...] = (
     "role-aux-nano",
     "role-aux-mid",
+    "role-aux-compression",
     "role-review",
 )
 
@@ -102,6 +103,34 @@ def _validate_merged(
     ]
     if missing:
         raise ValueError(f"Missing required LiteLLM role aliases: {missing}")
+
+    by_name_all = {
+        entry.get("model_name"): entry for entry in models if isinstance(entry, dict)
+    }
+    comp_entry = by_name_all.get("role-aux-compression") or {}
+    comp_info = comp_entry.get("model_info") or {}
+    comp_params = comp_entry.get("litellm_params") or {}
+    if "openrouter.ai" not in str(comp_params.get("api_base") or "").lower():
+        raise ValueError(
+            "role-aux-compression must remain Cloud-mandatory (scaledown/summarize)"
+        )
+    if int(comp_info.get("context_length") or 0) != 1048576:
+        raise ValueError(
+            "role-aux-compression must declare context_length: 1048576"
+        )
+    main_forbidden_fb = {"role-planner", "role-planner-cloud", "role-coder", "role-architect"}
+    for fb_rule in (merged.get("litellm_settings") or {}).get("fallbacks") or []:
+        if isinstance(fb_rule, dict) and "role-aux-compression" in fb_rule:
+            targets = list(fb_rule["role-aux-compression"] or [])
+            if "role-aux-compression-fallback" not in targets:
+                raise ValueError(
+                    "role-aux-compression must fallback immediately to role-aux-compression-fallback"
+                )
+            bad_main = main_forbidden_fb.intersection(targets)
+            if bad_main:
+                raise ValueError(
+                    f"role-aux-compression must NEVER fallback to main models: {sorted(bad_main)}"
+                )
 
     if profile == "rog_flow":
         max_vram = float(overlay_metadata.get("vram_budget_gb", 6))

@@ -5,10 +5,24 @@
 # sans toucher au code Python ni à l'interface web (:8095).
 # =============================================================================
 
-version: "1.0"
-matrix_reference: "Matrice DRH IA 06/12/2026"
+version: "1.7"
+matrix_reference: "Matrice DRH IA v1.7"
 litellm_proxy_url: "http://localhost:4000/v1"
 drh_journal_path: "A:\\obsidian\\dsh-vault\\06-journal\\TESTS_MODELES_DRH.md"
+
+moa_architect_topology:
+  version: "v1.7"
+  aggregator: "MiMo-V2.6-Pro"
+  aggregator_alias: "role-architect-aggregator"
+  references:
+    - name: "Hy4"
+      alias: "role-architect-finance"
+      reasoning_effort: "high"
+    - name: "Kimi K3.1 Pro"
+      alias: "role-architect-high"
+      reasoning_effort: "high"
+  fanout: "user_turn"
+  irreversible_decisions_only: true
 
 comfyui_phase2_suite:
   title: "Suite ComfyUI active (Phase 2 — 48 Go VRAM)"
@@ -129,7 +143,7 @@ hermes_auxiliary_mapping:
           max: "Cloud Qwen4-35B-A3B pendant DeepSeek (0 swap)"
     role-aux-mid:
       thinking: false
-      description: "Tâches de fond et gestion de contexte sans thinking lourd."
+      description: "Tâches de fond et gestion de contexte sans thinking lourd (hors compression)."
       fallback_chain:
         - role-aux-mid-cloud
         - role-planner
@@ -144,6 +158,26 @@ hermes_auxiliary_mapping:
           moyen: "Cloud éco Qwen4-35B-A3B pendant DeepSeek / Qwen4-35B-A3B local hors DeepSeek"
           high: "Cloud éco Qwen4-35B-A3B pendant DeepSeek (0 swap)"
           max: "Cloud éco Qwen4-35B-A3B / DeepSeek (0 swap)"
+    role-aux-compression:
+      thinking: false
+      cloud_mandatory: true
+      context_length: 1048576
+      trial_condition: "Essai conditionnel au bug role: tool #158684"
+      never_fallback_to_main: true
+      description: "Compression de contexte dédiée (Cloud obligatoire scaledown/summarize 1M ctx -> fallback immédiat claude-haiku-5.5, JAMAIS Main model)."
+      fallback_chain:
+        - role-aux-compression-fallback
+      routing_by_machine:
+        rog_flow:
+          local_pur: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
+          moyen: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
+          high: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
+          max: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
+        epyc:
+          local_pur: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
+          moyen: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
+          high: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
+          max: "Cloud obligatoire scaledown/summarize (1M ctx, essai #158684) -> claude-haiku-5.5 (jamais Main)"
     role-review:
       thinking: false
       description: "Revue de code dédiée (/review) alignée sur DeepSeek 1017."
@@ -203,11 +237,12 @@ hermes_auxiliary_mapping:
       alias: role-aux-nano
       hidden_from_desktop_ui: false
       purpose: "Réponses vocales ultra-courtes à faible latence."
-    # --- role-aux-mid (7 slots) ---
+    # --- role-aux-compression (1 slot dédié DRH v1.7) ---
     - slot: compression
-      alias: role-aux-mid
+      alias: role-aux-compression
       hidden_from_desktop_ui: false
-      purpose: "Compactage et résumé de contexte longue session."
+      purpose: "Compactage/résumé de contexte (Cloud scaledown/summarize 1M ctx, essai #158684 -> claude-haiku-5.5, JAMAIS Main)."
+    # --- role-aux-mid (6 slots) ---
     - slot: background_review
       alias: role-aux-mid
       hidden_from_desktop_ui: true
@@ -519,11 +554,14 @@ compositions:
         purpose: "Benchmark micro-tâches sans thinking"
       - role: role-aux-mid
         harness: "Hermes Aux Mid"
-        purpose: "Benchmark compression / goal_judge / background_review"
+        purpose: "Benchmark background_review / goal_judge / curator"
+      - role: role-aux-compression
+        harness: "Hermes Compression (1M ctx)"
+        purpose: "Essai conditionnel scaledown/summarize (#158684) -> claude-haiku-5.5"
     drh_bench_matrix:
       role-architect:
         titulaire:
-          label: "Kimi K3.1 Pro (high/max)"
+          label: "MoA v1.7 : MiMo-V2.6-Pro (agrég.) + Hy4 & Kimi K3.1 Pro (high)"
           slug: "openrouter/moonshotai/kimi-k3.1-pro"
           vram_gb: 0
         challengers:
@@ -614,3 +652,12 @@ compositions:
           - label: "Qwen4-35B-A3B local (EPYC hors DeepSeek uniquement)"
             slug: "ollama/qwen4:35b-a3b"
             vram_gb: 24
+      role-aux-compression:
+        titulaire:
+          label: "scaledown/summarize (Cloud 1M ctx, essai cond. #158684)"
+          slug: "openrouter/scaledown/summarize"
+          vram_gb: 0
+        challengers:
+          - label: "claude-haiku-5.5 (fallback immédiat, jamais Main)"
+            slug: "openrouter/anthropic/claude-haiku-5.5"
+            vram_gb: 0

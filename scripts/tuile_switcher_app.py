@@ -376,6 +376,7 @@ _HTML_UI = r"""<!DOCTYPE html>
             <option value="role-rag">role-rag</option>
             <option value="role-aux-nano">role-aux-nano</option>
             <option value="role-aux-mid">role-aux-mid</option>
+            <option value="role-aux-compression">role-aux-compression</option>
             <option value="role-review">role-review</option>
           </select>
         </label>
@@ -434,6 +435,7 @@ _HTML_UI = r"""<!DOCTYPE html>
 
   <section class="card">
     <h2>Slots principaux de la composition</h2>
+    <div id="moaBanner" class="alert ok hidden" style="margin-top:0;margin-bottom:10px;"></div>
     <table>
       <thead><tr><th>Alias LiteLLM</th><th>Harnais / Usage</th><th>Modèle / Routage effectif</th><th>Backend</th></tr></thead>
       <tbody id="mainSlotsBody"></tbody>
@@ -574,6 +576,15 @@ async function refreshPreview() {
   document.getElementById("btnApply").disabled = !v.ok;
 
   // Main slots table
+  const moaBanner = document.getElementById("moaBanner");
+  if (view.moa_architect_topology) {
+    const m = view.moa_architect_topology;
+    const refs = (m.references || []).map(r => `${r.name} (reasoning_effort: ${r.reasoning_effort})`).join(" + ");
+    moaBanner.innerHTML = `🏛️ <strong>Topologie MoA ${m.version} (<code>role-architect</code>)</strong> : Agrégateur <strong>${m.aggregator}</strong> ← Références <strong>${refs}</strong> • <code>fanout: ${m.fanout}</code>`;
+    moaBanner.classList.remove("hidden");
+  } else {
+    moaBanner.classList.add("hidden");
+  }
   const mb = document.getElementById("mainSlotsBody");
   mb.innerHTML = view.main_slots.map(s => `
     <tr>

@@ -42,6 +42,25 @@ def test_litellm_includes_hermes_auxiliary_aliases(profile: str):
         assert by_name["role-aux-mid"]["model_info"]["zero_swap"] is True
         assert by_name["role-review"]["model_info"]["zero_swap"] is True
 
+    # DRH v1.7 : 5th dedicated auxiliary alias role-aux-compression
+    comp = by_name["role-aux-compression"]
+    assert comp["model_info"]["cloud_mandatory"] is True
+    assert comp["model_info"]["context_length"] == 1048576
+    assert comp["model_info"]["never_fallback_to_main"] is True
+    assert "openrouter.ai" in comp["litellm_params"]["api_base"]
+    assert "compression" not in (by_name["role-aux-mid"]["model_info"].get("hermes_slots") or [])
+    assert "role-aux-compression-fallback" in by_name
+
+    # DRH v1.7 : MoA topology on role-architect
+    moa = by_name["role-architect"]["model_info"]["moa_topology"]
+    assert moa["version"] == "v1.7"
+    assert moa["aggregator"] == "MiMo-V2.6-Pro"
+    assert moa["fanout"] == "user_turn"
+    ref_names = {r["name"] for r in moa["references"]}
+    assert ref_names == {"Hy4", "Kimi K3.1 Pro"}
+    assert all(r["reasoning_effort"] == "high" for r in moa["references"])
+    assert "role-architect-aggregator" in by_name
+
 
 def test_epyc_validator_forbids_simultaneous_local_qwen4_with_deepseek():
     merged = build_config("epyc")
@@ -165,6 +184,10 @@ def test_hermes_auxiliary_generator_and_dry_run(tmp_path: Path):
 
     # All 15 active slots including the 3 hidden slots
     assert len(aux_block) == 15
+    assert aux_block["compression"]["model"] == "role-aux-compression"
+    assert aux_block["compression"]["context_length"] == 1048576
+    comp_fbs = [fb["model"] for fb in aux_block["compression"]["fallback_chain"]]
+    assert comp_fbs == ["role-aux-compression-fallback"]
     for hidden in ("background_review", "goal_judge", "monitor"):
         assert hidden in aux_block
     # Excluded non-LLM slots must never appear
@@ -175,12 +198,17 @@ def test_hermes_auxiliary_generator_and_dry_run(tmp_path: Path):
         assert cfg["base_url"] == "http://localhost:4000/v1"
         assert isinstance(cfg["fallback_chain"], list) and len(cfg["fallback_chain"]) >= 1
 
-    # EPYC local_pur routes aux-mid sequentially to resident role-planner
+    # EPYC local_pur routes aux-mid sequentially to resident role-planner,
+    # NEVER rerouting role-aux-compression to Main model!
     gen_local_pur = generate_hermes_auxiliary_config(
         reg, machine="epyc", composition_id="comp_1_site_code", tier="local_pur"
     )
     assert gen_local_pur["auxiliary"]["background_review"]["model"] == "role-planner"
     assert gen_local_pur["auxiliary"]["monitor"]["model"] == "role-planner"
+    assert gen_local_pur["auxiliary"]["compression"]["model"] == "role-aux-compression"
+    assert [
+        fb["model"] for fb in gen_local_pur["auxiliary"]["compression"]["fallback_chain"]
+    ] == ["role-aux-compression-fallback"]
 
     # Dry-run never writes to target path
     fake_hermes = tmp_path / "config.yaml"

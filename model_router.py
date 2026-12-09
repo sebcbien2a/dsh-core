@@ -44,7 +44,12 @@ class LiteLLMRole(str, Enum):
 
 
 LITELLM_ROLE_ALIASES: tuple[str, ...] = tuple(role.value for role in LiteLLMRole)
-LITELLM_AUX_ALIASES: tuple[str, ...] = ("role-aux-nano", "role-aux-mid", "role-review")
+LITELLM_AUX_ALIASES: tuple[str, ...] = (
+    "role-aux-nano",
+    "role-aux-mid",
+    "role-aux-compression",
+    "role-review",
+)
 DEFAULT_LITELLM_API_BASE = "http://localhost:4000/v1"
 LITELLM_API_BASE_ENV = "LITELLM_API_BASE"
 LITELLM_API_KEY_ENV = "LITELLM_MASTER_KEY"

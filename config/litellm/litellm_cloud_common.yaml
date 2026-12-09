@@ -1,11 +1,13 @@
 # =============================================================================
 # DSH-Core — LiteLLM GitOps : Base Cloud Commune (OpenRouter)
-# Alignée sur la Matrice DRH IA du 06/12/2026
+# Alignée sur la Matrice DRH IA v1.7 (topologie MoA + 5 alias auxiliaires)
 # Tous les slugs OpenRouter sont surchargeables via .env (périodes d'essai).
 # =============================================================================
 
 model_list:
-  # --- role-architect : Kimi K3.1 Pro (archi/code : medium / high / max) -----
+  # --- role-architect : Topologie MoA v1.7 -----------------------------------
+  # Agrégateur : MiMo-V2.6-Pro | Références : Hy4 + Kimi K3.1 Pro (reasoning_effort=high)
+  # fanout: user_turn | MoA réservé aux décisions irréversibles.
   - model_name: role-architect
     litellm_params:
       model: os.environ/LITELLM_ARCHITECT_MODEL
@@ -15,7 +17,32 @@ model_list:
     model_info:
       tier: max
       provider_role: architect_primary
-      matrix_label: "Kimi K3.1 Pro"
+      matrix_label: "MoA v1.7 : MiMo-V2.6-Pro (agrégateur) + Hy4 & Kimi K3.1 Pro (réf. high)"
+      moa_irreversible_only: true
+      moa_topology:
+        version: "v1.7"
+        aggregator: "MiMo-V2.6-Pro"
+        aggregator_alias: "role-architect-aggregator"
+        references:
+          - name: "Hy4"
+            alias: "role-architect-finance"
+            reasoning_effort: "high"
+          - name: "Kimi K3.1 Pro"
+            alias: "role-architect-high"
+            reasoning_effort: "high"
+        fanout: "user_turn"
+
+  # Agrégateur MoA v1.7 dédié : MiMo-V2.6-Pro
+  - model_name: role-architect-aggregator
+    litellm_params:
+      model: os.environ/LITELLM_VISION_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      tier: max
+      provider_role: moa_aggregator
+      matrix_label: "MiMo-V2.6-Pro (Agrégateur MoA v1.7)"
+      fanout: "user_turn"
       moa_irreversible_only: true
 
   - model_name: role-architect-medium
@@ -236,7 +263,8 @@ model_list:
       vram_idle_mb: 0
       matrix_label: "Cloud léger sans thinking (fallback)"
 
-  # role-aux-mid : fond/contexte (compression, background_review, curator, goal_judge...)
+  # role-aux-mid : fond/contexte (background_review, curator, goal_judge...)
+  # Note DRH v1.7 : auxiliary.compression est déplacé vers role-aux-compression.
   - model_name: role-aux-mid
     litellm_params:
       model: os.environ/LITELLM_AUX_MID_CLOUD_MODEL
@@ -248,7 +276,6 @@ model_list:
       thinking: false
       vram_idle_mb: 0
       hermes_slots:
-        - compression
         - background_review
         - curator
         - goal_judge
@@ -268,6 +295,41 @@ model_list:
       thinking: false
       vram_idle_mb: 0
       matrix_label: "Cloud éco sans thinking lourd (fallback)"
+
+  # role-aux-compression : 5e alias auxiliaire dédié à auxiliary.compression (DRH v1.7)
+  # Cloud obligatoire scaledown/summarize (essai conditionnel bug role: tool #158684,
+  # context_length: 1048576), fallback immédiat claude-haiku-5.5 (JAMAIS Main model).
+  - model_name: role-aux-compression
+    litellm_params:
+      model: os.environ/LITELLM_AUX_COMPRESSION_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 16384
+    model_info:
+      tier: aux_compression
+      cloud_mandatory: true
+      thinking: false
+      trial: true
+      trial_condition: "Essai conditionnel au bug role: tool #158684"
+      context_length: 1048576
+      vram_idle_mb: 0
+      never_fallback_to_main: true
+      hermes_slots:
+        - compression
+      matrix_label: "Cloud scaledown/summarize (1M ctx, essai cond. #158684) -> claude-haiku-5.5"
+
+  - model_name: role-aux-compression-fallback
+    litellm_params:
+      model: os.environ/LITELLM_AUX_COMPRESSION_FALLBACK_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 16384
+    model_info:
+      tier: aux_compression
+      cloud_mandatory: true
+      thinking: false
+      vram_idle_mb: 0
+      matrix_label: "Cloud claude-haiku-5.5 (fallback immédiat compression — jamais Main)"
 
   # role-review : auxiliary.review (/review de code, aligné sur role-planner)
   - model_name: role-review
@@ -311,6 +373,8 @@ litellm_settings:
     - role-aux-mid:
         - role-aux-mid-cloud
         - role-planner
+    - role-aux-compression:
+        - role-aux-compression-fallback
     - role-review:
         - role-planner
         - role-architect

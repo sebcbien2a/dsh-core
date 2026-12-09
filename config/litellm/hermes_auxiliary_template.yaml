@@ -103,16 +103,13 @@ auxiliary:
     provider: openai
     base_url: http://localhost:4000/v1
     api_key: ${LITELLM_MASTER_KEY}
-    model: role-aux-mid
+    model: role-aux-compression
     fallback_chain:
     - provider: openai
       base_url: http://localhost:4000/v1
       api_key: ${LITELLM_MASTER_KEY}
-      model: role-aux-mid-cloud
-    - provider: openai
-      base_url: http://localhost:4000/v1
-      api_key: ${LITELLM_MASTER_KEY}
-      model: role-planner
+      model: role-aux-compression-fallback
+    context_length: 1048576
     extra_body:
       reasoning_effort: none
   background_review:

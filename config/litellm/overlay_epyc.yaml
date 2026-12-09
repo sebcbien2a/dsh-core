@@ -178,6 +178,8 @@ litellm_settings:
     - role-aux-mid:
         - role-aux-mid-cloud
         - role-planner-cloud
+    - role-aux-compression:
+        - role-aux-compression-fallback
     - role-review:
         - role-planner-cloud
         - role-architect
