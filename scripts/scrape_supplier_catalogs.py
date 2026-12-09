@@ -97,8 +97,12 @@ def extract_paintcar_references(text: str, sku: str = "") -> list[str]:
 
     if sku:
         _add(sku)
-    # Explicit "Cod. 3308330" / "Ref. 3301001" patterns
-    for m in re.finditer(r"(?:cod\.?|ref\.?|art\.?)\s*[:#]?\s*([A-Z0-9][A-Z0-9._/-]{3,18})", text, re.I):
+    # Explicit "Cod. 3308330" / "Ref. 3301001" patterns (word boundary + must contain a digit)
+    for m in re.finditer(
+        r"\b(?:cod\.?|ref\.?|art\.?)\s*[:#]?\s*([A-Z0-9]*\d[A-Z0-9._/-]{2,18})",
+        text,
+        re.I,
+    ):
         _add(m.group(1))
     # Standalone 7-digit Paintcar numeric codes (330xxxx, 331xxxx, etc.)
     for m in re.finditer(r"\b(33\d{5}|34\d{5}|35\d{5}|45\d{5})\b", text):

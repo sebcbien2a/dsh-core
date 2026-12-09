@@ -12,6 +12,7 @@ from PIL import Image
 from scripts.commercial_indexer import INDEX_FILENAME, index_commercial_resources
 from scripts.generate_client_proposal import (
     generate_client_proposal,
+    generate_proposal_from_excel,
     generate_proposal_from_profile,
 )
 
@@ -172,6 +173,54 @@ def test_generate_proposal_from_yaml_profile_with_brand_rules(tmp_path: Path):
     assert "-50 %" in html_text
     assert "-30 %" in html_text
     assert "Prix Net" in html_text
+    assert Path(res["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_generate_proposal_from_excel_plaquette_mode(tmp_path: Path):
+    root = _build_synthetic_commercial_tree(tmp_path / "commercial")
+    # Add Paintcar 3301001 in supplier tariff + Q-Refinish 40-444 photo
+    wb_t = openpyxl.Workbook()
+    ws_t = wb_t.active
+    ws_t.append(["Référence", "Désignation", "Conditionnement", "Prix HT"])
+    ws_t.append(["3301001", "Masilla GLOBAL SOFT", "1,3 Kg", 20.86])
+    wb_t.save(root / "01_tarifs_fournisseurs/Paintcar/tarif_global.xlsx")
+    _make_synthetic_png(
+        root / "04_photos_plv_branding/photos_produits/Qrefinish/40-444_High_Build_Primer_Kit.png",
+        (0, 120, 200),
+    )
+    index_commercial_resources(root)
+
+    # Synthetic client Excel mirroring Clinic Auto layout
+    xl = root / "02_tarif_client_maitre/clinicauto_liste.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["TYPE", "MARQUE", "Produit", "Detail", None, "PRIX TARIF", "Prix net proposé"])
+    ws.append(["APPRET", None, "GARNISSANT 444", "KIT appret et durcisseur", None, None, 62])
+    ws.append(["MASTIC", "PAINTCAR", "GLOBAL SOFT EN 1,3 KG", None, None, None, -0.5])
+    wb.save(xl)
+
+    res = generate_proposal_from_excel(
+        xl,
+        client_name="Carrosserie Clinic Auto (Chollet)",
+        commercial_root=root,
+        layout="plaquette",
+        output_stem="Offre_Test_v1",
+        issue_date=datetime(2026, 12, 9),
+    )
+    assert res["products_count"] == 2
+    assert res["unresolved_prices"] == []
+    by_ref = {p["reference"]: p for p in res["products"]}
+    assert by_ref["Q 40-444"]["marque"] == "Qrefinish"
+    assert by_ref["Q 40-444"]["prix_propose_ht"] == 62.0
+    assert by_ref["Q 40-444"]["remise_label"] == "PRIX NET"
+    assert by_ref["3301001"]["prix_ht"] == 20.86
+    assert by_ref["3301001"]["prix_propose_ht"] == 10.43
+    assert by_ref["3301001"]["remise_label"] == "-50 %"
+
+    html_text = Path(res["html_path"]).read_text(encoding="utf-8")
+    assert "Carrosserie Clinic Auto (Chollet)" in html_text
+    assert "Apprêts &amp; Vernis" in html_text
+    assert "Mastic &amp; Dégraissant" in html_text
     assert Path(res["pdf_path"]).read_bytes().startswith(b"%PDF-")
 
 

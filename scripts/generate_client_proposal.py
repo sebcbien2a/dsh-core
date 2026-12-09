@@ -647,6 +647,882 @@ def _render_pdf_reportlab(
     doc.build(story)
 
 
+PLAQUETTE_FAMILIES: tuple[str, ...] = (
+    "Apprêts & Vernis",
+    "Mastic & Dégraissant",
+    "Aérosols & Antigravillons",
+    "Masques & Abrasifs",
+    "Godets & Masquage",
+)
+
+
+def classify_plaquette_family(type_label: str, designation: str = "") -> str:
+    """Map a product type/designation into one of the 5 PLV plaquette families."""
+    blob = _fold(f"{type_label} {designation}")
+    if any(k in blob for k in ("appret", "vernis", "garnissant", "efficlear", "sublime", "clear", "primer")) and not any(
+        k in blob for k in ("bombe", "aerosol", "spray")
+    ):
+        return "Apprêts & Vernis"
+    if any(k in blob for k in ("mastic", "degraissant", "desengrasante", "colle", "global soft", "50-400")):
+        return "Mastic & Dégraissant"
+    if any(k in blob for k in ("bombe", "aerosol", "spray", "antigravillon", "gravit", "structurant")):
+        return "Aérosols & Antigravillons"
+    if any(k in blob for k in ("masque", "poussiere", "twinresp", "padm", "disque", "csd", "scd-1", "abrasif")):
+        return "Masques & Abrasifs"
+    if any(k in blob for k in ("cup", "ppcup", "godet", "tirot", "paintape", "film", "paintplast", "masquage")):
+        return "Godets & Masquage"
+    return "Mastic & Dégraissant"
+
+
+def render_plaquette_html(
+    *,
+    client_name: str,
+    proposal_title: str,
+    products: Sequence[dict[str, Any]],
+    commercial_root: Path,
+    logo_path: Optional[Path] = None,
+    client_contact: str = "",
+    conditions: Optional[Sequence[str]] = None,
+    issue_date: Optional[datetime] = None,
+) -> str:
+    """Render an illustrated PLV-style commercial brochure (HTML, A4 print-ready)."""
+    now = issue_date or datetime.now()
+    valid_until = now + timedelta(days=30)
+    conds = list(conditions or DEFAULT_CONDITIONS)
+
+    logo_html = _default_apd_svg_logo()
+    if logo_path is not None:
+        uri = _image_to_data_uri(logo_path, max_size=(240, 74))
+        if uri:
+            logo_html = f'<img src="{uri}" alt="Logo APD" style="max-height:58px;max-width:210px;object-fit:contain;" />'
+
+    grouped: dict[str, list[dict[str, Any]]] = {fam: [] for fam in PLAQUETTE_FAMILIES}
+    for p in products:
+        fam = p.get("famille") or classify_plaquette_family(
+            str(p.get("type_label") or ""), str(p.get("designation") or "")
+        )
+        grouped.setdefault(fam, []).append(p)
+
+    sections_html: list[str] = []
+    for fam, items in grouped.items():
+        if not items:
+            continue
+        cards: list[str] = []
+        for p in items:
+            photo_html = '<div class="p-thumb-empty">Visuel à venir</div>'
+            if p.get("photo_path"):
+                uri = _image_to_data_uri(commercial_root / p["photo_path"], max_size=(180, 180))
+                if uri:
+                    photo_html = f'<img class="p-thumb" src="{uri}" alt="{html.escape(str(p.get("designation", "")))}" />'
+
+            rem_label = str(p.get("remise_label") or "PRIX NET")
+            is_discount = rem_label.startswith("-")
+            badge_cls = "badge-disc" if is_discount else "badge-net"
+            badge_txt = rem_label if is_discount else "PRIX NET"
+
+            tarif_strike = ""
+            if is_discount and p.get("prix_ht") is not None:
+                tarif_strike = f'<span class="price-old">{_fmt_eur(p.get("prix_ht"))} HT</span>'
+
+            net_price = (
+                f'{_fmt_eur(p.get("prix_propose_ht"))} <span class="ht-unit">HT</span>'
+                if p.get("prix_propose_ht") is not None
+                else '<span class="price-tbd">Tarif à confirmer</span>'
+            )
+
+            ref_txt = str(p.get("reference") or "").strip()
+            ref_badge = f'<span class="p-ref">Réf. {html.escape(ref_txt)}</span>' if ref_txt else ""
+            cond_txt = str(p.get("conditionnement") or "").strip()
+            cond_html = f'<div class="p-cond">{html.escape(cond_txt)}</div>' if cond_txt else ""
+
+            cards.append(
+                '<div class="p-card">'
+                f'  <div class="p-media">{photo_html}</div>'
+                '  <div class="p-body">'
+                '    <div class="p-top">'
+                f'      <span class="p-brand">{html.escape(str(p.get("marque", "")).upper())}</span>'
+                f'      {ref_badge}'
+                '    </div>'
+                f'    <div class="p-name">{html.escape(str(p.get("designation", "")))}</div>'
+                f'    {cond_html}'
+                '    <div class="p-price-row">'
+                f'      <span class="{badge_cls}">{html.escape(badge_txt)}</span>'
+                f'      <div class="p-prices">{tarif_strike}<span class="price-net">{net_price}</span></div>'
+                '    </div>'
+                '  </div>'
+                '</div>'
+            )
+
+        sections_html.append(
+            '<section class="fam-section">'
+            f'  <div class="fam-header"><span>{html.escape(fam)}</span>'
+            f'  <span class="fam-count">{len(items)} produit(s)</span></div>'
+            f'  <div class="cards-grid">{"".join(cards)}</div>'
+            '</section>'
+        )
+
+    cond_items = "".join(f"<li>{html.escape(c)}</li>" for c in conds)
+    contact_line = f' • Contact : {html.escape(client_contact)}' if client_contact else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<title>{html.escape(proposal_title)} — {html.escape(client_name)}</title>
+<style>
+  @page {{ size: A4; margin: 11mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    font-family: "Segoe UI", Arial, sans-serif; color: {APD_BRAND['text_hex']};
+    margin: 0; padding: 18px; background: #F8FAFC; font-size: 12.5px; line-height: 1.4;
+  }}
+  .sheet {{
+    max-width: 960px; margin: 0 auto; background: #FFFFFF;
+    padding: 20px 22px; border-radius: 10px; box-shadow: 0 2px 12px rgba(15,42,74,.08);
+  }}
+  .hero {{
+    display: flex; justify-content: space-between; align-items: center; gap: 16px;
+    border-bottom: 4px solid {APD_BRAND['primary_hex']}; padding-bottom: 14px; margin-bottom: 14px;
+  }}
+  .hero-left h1 {{ margin: 6px 0 2px; font-size: 16px; color: {APD_BRAND['primary_hex']}; letter-spacing: .2px; }}
+  .hero-left .tag {{ font-size: 11px; color: {APD_BRAND['muted_hex']}; }}
+  .hero-right {{
+    background: linear-gradient(135deg, {APD_BRAND['primary_hex']}, #1E3A5F);
+    color: #FFFFFF; padding: 12px 16px; border-radius: 8px; text-align: right; min-width: 280px;
+  }}
+  .hero-right .kicker {{ font-size: 10px; text-transform: uppercase; letter-spacing: .8px; color: #7DD3FC; }}
+  .hero-right .client {{ font-size: 16px; font-weight: 700; margin: 2px 0; }}
+  .hero-right .meta {{ font-size: 11px; opacity: .9; }}
+  .fam-section {{ margin-bottom: 16px; page-break-inside: avoid; }}
+  .fam-header {{
+    background: {APD_BRAND['primary_hex']}; color: #FFFFFF; padding: 7px 12px;
+    border-left: 5px solid {APD_BRAND['accent_hex']}; border-radius: 6px;
+    display: flex; justify-content: space-between; align-items: center;
+    font-weight: 700; font-size: 13px; text-transform: uppercase; letter-spacing: .4px;
+    margin-bottom: 10px;
+  }}
+  .fam-count {{ font-size: 11px; font-weight: 600; color: #BAE6FD; text-transform: none; }}
+  .cards-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
+  .p-card {{
+    display: flex; gap: 10px; border: 1px solid {APD_BRAND['border_hex']};
+    border-radius: 8px; padding: 9px 10px; background: #FFFFFF;
+    align-items: center; break-inside: avoid;
+  }}
+  .p-media {{
+    width: 82px; height: 82px; flex: 0 0 82px; display: flex; align-items: center;
+    justify-content: center; border: 1px solid #E2E8F0; border-radius: 6px; background: #FFFFFF; padding: 3px;
+  }}
+  .p-thumb {{ max-width: 76px; max-height: 76px; object-fit: contain; }}
+  .p-thumb-empty {{ font-size: 9.5px; color: #94A3B8; text-align: center; }}
+  .p-body {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }}
+  .p-top {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
+  .p-brand {{
+    font-size: 10px; font-weight: 700; color: #FFFFFF; background: {APD_BRAND['accent_hex']};
+    padding: 1.5px 6px; border-radius: 4px; letter-spacing: .3px;
+  }}
+  .p-ref {{ font-size: 10px; font-family: Consolas, monospace; color: {APD_BRAND['muted_hex']}; font-weight: 600; }}
+  .p-name {{ font-weight: 700; font-size: 12.2px; color: {APD_BRAND['primary_hex']}; line-height: 1.25; }}
+  .p-cond {{ font-size: 10.8px; color: {APD_BRAND['muted_hex']}; }}
+  .p-price-row {{
+    margin-top: 4px; padding-top: 5px; border-top: 1px dashed #E2E8F0;
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  }}
+  .badge-disc {{
+    background: #16A34A; color: #FFFFFF; font-weight: 800; font-size: 10.5px;
+    padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+  }}
+  .badge-net {{
+    background: #0F2A4A; color: #E0F2FE; font-weight: 700; font-size: 10px;
+    padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+  }}
+  .p-prices {{ text-align: right; display: flex; flex-direction: column; align-items: flex-end; }}
+  .price-old {{ font-size: 10.5px; color: #94A3B8; text-decoration: line-through; }}
+  .price-net {{ font-size: 14.5px; font-weight: 800; color: {APD_BRAND['primary_hex']}; white-space: nowrap; }}
+  .ht-unit {{ font-size: 10px; font-weight: 600; color: {APD_BRAND['muted_hex']}; }}
+  .price-tbd {{ font-size: 11px; color: #B45309; font-weight: 700; }}
+  .conditions {{
+    margin-top: 14px; background: {APD_BRAND['surface_hex']}; border: 1px solid {APD_BRAND['border_hex']};
+    border-radius: 8px; padding: 11px 15px;
+  }}
+  .conditions h3 {{ margin: 0 0 5px; font-size: 11.5px; color: {APD_BRAND['primary_hex']}; text-transform: uppercase; }}
+  .conditions ul {{ margin: 0; padding-left: 16px; font-size: 11px; color: {APD_BRAND['muted_hex']}; }}
+  footer {{
+    margin-top: 14px; text-align: center; font-size: 10px; color: #64748B;
+    border-top: 1px solid {APD_BRAND['border_hex']}; padding-top: 8px;
+  }}
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="hero">
+    <div class="hero-left">
+      {logo_html}
+      <h1>{APD_BRAND['company_name']}</h1>
+      <div class="tag">{APD_BRAND['tagline']} • SIRET {APD_BRAND['siret']} • TVA {APD_BRAND['vat_number']}</div>
+    </div>
+    <div class="hero-right">
+      <div class="kicker">{html.escape(proposal_title)}</div>
+      <div class="client">{html.escape(client_name)}</div>
+      <div class="meta">Émise le {now.strftime('%d/%m/%Y')} • Valable jusqu'au {valid_until.strftime('%d/%m/%Y')}{contact_line}</div>
+    </div>
+  </div>
+
+  {"".join(sections_html)}
+
+  <div class="conditions">
+    <h3>Conditions Commerciales</h3>
+    <ul>{cond_items}</ul>
+  </div>
+
+  <footer>
+    {APD_BRAND['company_name']} — SIREN {APD_BRAND['siren']} — TVA Intracom. {APD_BRAND['vat_number']} — Offre tarifaire HT illustrée ({len(products)} références)
+  </footer>
+</div>
+</body>
+</html>
+"""
+
+
+def _render_plaquette_pdf_reportlab(
+    *,
+    pdf_path: Path,
+    client_name: str,
+    proposal_title: str,
+    products: Sequence[dict[str, Any]],
+    commercial_root: Path,
+    logo_path: Optional[Path] = None,
+    client_contact: str = "",
+    conditions: Optional[Sequence[str]] = None,
+    issue_date: Optional[datetime] = None,
+) -> None:
+    """Render an illustrated 2-column PLV plaquette PDF via ReportLab + Pillow."""
+    from PIL import Image as PILImage
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        Image as RLImage,
+        KeepTogether,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
+    now = issue_date or datetime.now()
+    valid_until = now + timedelta(days=30)
+    conds = list(conditions or DEFAULT_CONDITIONS)
+
+    primary = colors.HexColor(APD_BRAND["primary_hex"])
+    accent = colors.HexColor(APD_BRAND["accent_hex"])
+    surface = colors.HexColor(APD_BRAND["surface_hex"])
+    border = colors.HexColor(APD_BRAND["border_hex"])
+    muted = colors.HexColor(APD_BRAND["muted_hex"])
+    green = colors.HexColor("#16A34A")
+
+    styles = getSampleStyleSheet()
+    s_title = ParagraphStyle("PlTitle", parent=styles["Heading2"], textColor=primary, fontSize=12.5, leading=15, spaceAfter=1)
+    s_small = ParagraphStyle("PlSmall", parent=styles["Normal"], textColor=muted, fontSize=7.8, leading=10)
+    s_hero_r = ParagraphStyle("PlHeroR", parent=styles["Normal"], textColor=colors.white, fontSize=8.5, leading=12, alignment=2)
+    s_fam = ParagraphStyle("PlFam", parent=styles["Normal"], fontName="Helvetica-Bold", textColor=colors.white, fontSize=9.5, leading=12)
+    s_card = ParagraphStyle("PlCard", parent=styles["Normal"], fontSize=8, leading=10.2, textColor=colors.HexColor("#0F172A"))
+    s_price = ParagraphStyle("PlPrice", parent=styles["Normal"], fontSize=9, leading=11.5, alignment=2, textColor=primary)
+    s_cond_h = ParagraphStyle("PlCondH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, textColor=primary)
+
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = SimpleDocTemplate(
+        str(pdf_path),
+        pagesize=A4,
+        leftMargin=11 * mm,
+        rightMargin=11 * mm,
+        topMargin=11 * mm,
+        bottomMargin=11 * mm,
+        title=f"{proposal_title} - {client_name}",
+        author=APD_BRAND["company_name"],
+    )
+
+    story: list[Any] = []
+
+    # Hero banner
+    left_flow: list[Any] = []
+    if logo_path is not None and logo_path.exists() and logo_path.suffix.lower() != ".svg":
+        try:
+            with PILImage.open(logo_path) as im:
+                w, h = im.size
+                scale = min((42 * mm) / max(w, 1), (15 * mm) / max(h, 1))
+                left_flow.append(RLImage(str(logo_path), width=w * scale, height=h * scale))
+        except Exception:
+            pass
+    left_flow.append(Paragraph(f"<b>{html.escape(APD_BRAND['company_name'])}</b>", s_title))
+    left_flow.append(Paragraph(f"{html.escape(APD_BRAND['tagline'])} • TVA {APD_BRAND['vat_number']}", s_small))
+
+    contact_br = f"<br/>Contact : {html.escape(client_contact)}" if client_contact else ""
+    right_p = Paragraph(
+        f"<font color='#7DD3FC' size='7.5'><b>{html.escape(proposal_title.upper())}</b></font><br/>"
+        f"<font size='11'><b>{html.escape(client_name)}</b></font><br/>"
+        f"Date : {now.strftime('%d/%m/%Y')} • Validité : {valid_until.strftime('%d/%m/%Y')}{contact_br}",
+        s_hero_r,
+    )
+    hero_tbl = Table([[left_flow, right_p]], colWidths=[112 * mm, 76 * mm])
+    hero_tbl.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("BACKGROUND", (1, 0), (1, 0), primary),
+                ("LEFTPADDING", (1, 0), (1, 0), 9),
+                ("RIGHTPADDING", (1, 0), (1, 0), 9),
+                ("TOPPADDING", (1, 0), (1, 0), 7),
+                ("BOTTOMPADDING", (1, 0), (1, 0), 7),
+                ("LINEBELOW", (0, 0), (-1, 0), 2.0, primary),
+            ]
+        )
+    )
+    story.append(hero_tbl)
+    story.append(Spacer(1, 4.5 * mm))
+
+    grouped: dict[str, list[dict[str, Any]]] = {fam: [] for fam in PLAQUETTE_FAMILIES}
+    for p in products:
+        fam = p.get("famille") or classify_plaquette_family(
+            str(p.get("type_label") or ""), str(p.get("designation") or "")
+        )
+        grouped.setdefault(fam, []).append(p)
+
+    def _build_card(p: dict[str, Any]) -> Table:
+        thumb: Any = Paragraph("<font color='#94A3B8' size='6.8'>Visuel<br/>à venir</font>", s_small)
+        if p.get("photo_path"):
+            img_file = commercial_root / p["photo_path"]
+            if img_file.exists() and img_file.suffix.lower() != ".svg":
+                try:
+                    with PILImage.open(img_file) as im:
+                        im_rgb = im.convert("RGB")
+                        im_rgb.thumbnail((180, 180))
+                        w, h = im_rgb.size
+                        scale = min((19 * mm) / max(w, 1), (19 * mm) / max(h, 1))
+                        buf = io.BytesIO()
+                        im_rgb.save(buf, format="PNG")
+                        buf.seek(0)
+                        thumb = RLImage(buf, width=w * scale, height=h * scale)
+                except Exception:
+                    pass
+
+        marque = html.escape(str(p.get("marque", "")).upper())
+        ref = html.escape(str(p.get("reference", "")).strip())
+        ref_part = f" <font color='#475569' size='7'>• Réf. {ref}</font>" if ref else ""
+        desig = html.escape(str(p.get("designation", "")))
+        cond = html.escape(str(p.get("conditionnement", "")).strip())
+        cond_part = f"<br/><font color='#475569' size='7.2'>{cond}</font>" if cond else ""
+
+        rem_label = str(p.get("remise_label") or "PRIX NET")
+        is_disc = rem_label.startswith("-")
+        badge_color = "#16A34A" if is_disc else "#0F2A4A"
+        badge_txt = html.escape(rem_label if is_disc else "PRIX NET")
+
+        old_part = ""
+        if is_disc and p.get("prix_ht") is not None:
+            old_part = f"<font color='#94A3B8' size='7.5'><strike>{_fmt_eur(p.get('prix_ht'))} HT</strike></font>  "
+        net_part = (
+            f"<b>{_fmt_eur(p.get('prix_propose_ht'))} HT</b>"
+            if p.get("prix_propose_ht") is not None
+            else "<font color='#B45309'><b>Tarif à confirmer</b></font>"
+        )
+
+        body_p = Paragraph(
+            f"<font color='#0088B8' size='7.2'><b>{marque}</b></font>{ref_part}<br/>"
+            f"<b>{desig}</b>{cond_part}<br/>"
+            f"<font color='{badge_color}' size='7.5'><b>[{badge_txt}]</b></font>  {old_part}{net_part}",
+            s_card,
+        )
+
+        card = Table([[thumb, body_p]], colWidths=[22 * mm, 69 * mm])
+        card.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.5, border),
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("ALIGN", (0, 0), (0, 0), "CENTER"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        return card
+
+    for fam, items in grouped.items():
+        if not items:
+            continue
+        fam_bar = Table(
+            [[Paragraph(f"{html.escape(fam.upper())}  <font color='#BAE6FD' size='7.5'>({len(items)} produit(s))</font>", s_fam)]],
+            colWidths=[188 * mm],
+        )
+        fam_bar.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), primary),
+                    ("LINEBEFORE", (0, 0), (0, -1), 3.0, accent),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+
+        grid_rows: list[list[Any]] = []
+        for i in range(0, len(items), 2):
+            c1 = _build_card(items[i])
+            c2 = _build_card(items[i + 1]) if i + 1 < len(items) else ""
+            grid_rows.append([c1, c2])
+
+        grid_tbl = Table(grid_rows, colWidths=[94 * mm, 94 * mm])
+        grid_tbl.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 1.5),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ]
+            )
+        )
+        story.append(KeepTogether([fam_bar, Spacer(1, 1.5 * mm), grid_tbl, Spacer(1, 3.5 * mm)]))
+
+    story.append(Paragraph("CONDITIONS COMMERCIALES", s_cond_h))
+    story.append(Spacer(1, 1.5 * mm))
+    for cond in conds:
+        story.append(Paragraph(f"• {html.escape(cond)}", s_small))
+
+    doc.build(story)
+
+
+def _parse_excel_price_or_discount(val: Any) -> tuple[str, Optional[float]]:
+    """Classify Excel 'Prix net proposé' cell as ('discount', pct) or ('net', eur)."""
+    if val is None:
+        return ("unknown", None)
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if -1.0 <= num < 0.0:
+            return ("discount", round(abs(num) * 100.0, 2))
+        if num > 0.0:
+            return ("net", round(num, 2))
+        return ("unknown", None)
+    txt = str(val).strip().lower()
+    if not txt:
+        return ("unknown", None)
+    m_pct = re.search(r"-\s*(\d+(?:[.,]\d+)?)\s*%", txt)
+    if m_pct:
+        return ("discount", round(float(m_pct.group(1).replace(",", ".")), 2))
+    cleaned = re.sub(r"[^0-9,.-]", "", txt).replace(",", ".")
+    try:
+        num = float(cleaned)
+        if -1.0 <= num < 0.0:
+            return ("discount", round(abs(num) * 100.0, 2))
+        if num > 0:
+            return ("net", round(num, 2))
+    except ValueError:
+        pass
+    return ("unknown", None)
+
+
+def _resolve_excel_line_against_index(
+    *,
+    type_label: str,
+    raw_brand: str,
+    raw_prod: str,
+    raw_detail: str,
+    explicit_tarif: Optional[float],
+    mode: str,
+    value: Optional[float],
+    index_products: Sequence[dict[str, Any]],
+    commercial_root: Path,
+) -> tuple[dict[str, Any], Optional[str]]:
+    """Resolve one proposal Excel line against 00_INDEX_COMMERCIAL.json without inventing prices."""
+    combined_raw = f"{type_label} {raw_prod} {raw_detail}".strip()
+    folded_all = _fold(combined_raw)
+    brand = normalize_brand(raw_brand, fallback=raw_brand or "APD")
+
+    # Explicit business correction: GARNISSANT 444 at 62 EUR HT is QREFINISH Kit Q 40-444 (4,375 L)
+    if "garnissant 444" in folded_all or ("444" in folded_all and "appret" in folded_all):
+        photo_rel = "04_photos_plv_branding/photos_produits/Qrefinish/40-444_High_Build_Primer_Kit.png"
+        return (
+            {
+                "famille": "Apprêts & Vernis",
+                "type_label": type_label,
+                "marque": "Qrefinish",
+                "reference": "Q 40-444",
+                "designation": "Apprêt garnissant 2K High Build Primer 4:1 (gris / noir / blanc)",
+                "conditionnement": "Kit 3,5 L + durcisseur Q 40-444H 875 ml (soit 4,375 L)",
+                "prix_ht": None,
+                "remise_client_pct": 0.0,
+                "remise_label": "PRIX NET",
+                "prix_propose_ht": round(value, 2) if value is not None else 62.0,
+                "quantite": 1.0,
+                "total_ligne_ht": round(value, 2) if value is not None else 62.0,
+                "photo_path": photo_rel if (commercial_root / photo_rel).exists() else None,
+                "ft_path": None,
+            },
+            None,
+        )
+
+    # Extract explicit reference code from product/detail text if present
+    ref_candidates: list[str] = []
+    for pat in (
+        r"\b(33\d{5})\b",
+        r"\b(50-400|70-272|40-444)\b",
+        r"\b(TWINRESP-LARGE|PADM-10V|SCD-1|PPCUP-385|PPCUP-750|PPCUP-1400)\b",
+        r"\b(34402|87111)\b",
+    ):
+        m = re.search(pat, combined_raw, re.I)
+        if m:
+            ref_candidates.append(m.group(1).upper())
+
+    brand_prods = [p for p in index_products if normalize_brand(p.get("marque", "")) == brand]
+    matched_prod: Optional[dict[str, Any]] = None
+    warning_msg: Optional[str] = None
+
+    # 1. Exact reference lookup
+    for rc in ref_candidates:
+        for p in brand_prods:
+            if str(p.get("reference", "")).strip().upper() == rc:
+                matched_prod = p
+                break
+        if matched_prod:
+            break
+
+    # 2. Targeted deterministic rules for known family lines in Clinic Auto Excel
+    if matched_prod is None and brand == "Paintcar":
+        if "global soft" in folded_all and ("1,3" in folded_all or "1.3" in folded_all):
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "3301001"), None)
+        elif "garnissant sublime" in folded_all:
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "3302045"), None)
+        elif "sublime" in folded_all and "vernis" in folded_all:
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "3303146"), None)
+        elif "efficlear" in folded_all:
+            matched_prod = next((p for p in brand_prods if "efficlear" in _fold(p.get("designation", ""))), None)
+
+    if matched_prod is None and brand == "Novol / Spectral":
+        if "355" in folded_all:
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "87111"), None)
+        elif "34402" in folded_all:
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "34402"), None)
+        elif "antigravillon" in folded_all and "aerosol" in folded_all:
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "34202"), None)
+        elif "antigravillon" in folded_all and ("cartouche" in folded_all or "1 l" in folded_all):
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "37831"), None)
+        elif "noir" in folded_all and ("mat" in folded_all or "sat" in folded_all or "bril" in folded_all):
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "34352"), None)
+        elif "structurant" in folded_all:
+            matched_prod = next((p for p in brand_prods if str(p.get("reference")) == "34502"), None)
+
+    # Determine clean display designation & conditioning
+    designation = f"{raw_prod}".strip()
+    conditionnement = f"{raw_detail}".strip()
+    ref_out = ref_candidates[0] if ref_candidates else (str(matched_prod.get("reference", "")) if matched_prod else "")
+
+    if brand == "Qrefinish" and ("272" in folded_all and "vernis" in folded_all):
+        ref_out = "Q 70-272"
+        designation = "Vernis 2K HS Express 2:1 (Q-Refinish 272)"
+        conditionnement = conditionnement or "Kit vernis 5 L + durcisseur 2,5 L (soit 7,5 L)"
+    elif brand == "Qrefinish" and "50-400" in folded_all:
+        ref_out = "Q 50-400"
+        designation = "Colle plastique bi-composant Q-Refinish 50-400"
+    elif brand == "Paintcar" and "garnissant sublime" in folded_all:
+        ref_out = "3302045"
+        designation = "Apprêt garnissant Primer Sublime (Gris / Noir / Blanc)"
+        conditionnement = "Kit apprêt 3 L + durcisseur 0,5 L"
+    elif brand == "Paintcar" and "efficlear" in folded_all:
+        ref_out = "3303170"
+        designation = "Vernis EFFICLEAR Paintcar"
+        conditionnement = "Kit vernis + durcisseur (7,5 L)"
+    elif brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all:
+        ref_out = "3303146"
+        designation = "Vernis Clear Sublime Paintcar"
+        conditionnement = "Kit vernis 5 L + 2 durcisseurs C2000 ou C4000 (7 L)"
+    elif brand == "Paintcar" and "global soft" in folded_all:
+        ref_out = "3301001"
+        designation = "Mastic Masilla GLOBAL SOFT Paintcar"
+        conditionnement = "Boîte 1,3 Kg"
+    elif brand == "Novol / Spectral":
+        if "355" in folded_all:
+            ref_out = "87111"
+            designation = "Apprêt garnissant Spectral UNDER 355 aérosol"
+            conditionnement = "Aérosol 500 ml"
+        elif "34402" in folded_all:
+            ref_out = "34402"
+            designation = "Primaire acrylique gris Novol / Spectral aérosol"
+            conditionnement = "Aérosol 500 ml"
+        elif "antigravillon" in folded_all and "aerosol" in folded_all:
+            ref_out = "34202 / 34222"
+            designation = "Antigravillon MS aérosol (Gris ou Noir)"
+            conditionnement = "Aérosol 500 ml"
+        elif "antigravillon" in folded_all and ("cartouche" in folded_all or "1 l" in folded_all):
+            ref_out = "37831"
+            designation = "Antigravillon Gravit 600 MS cartouche (Blanc / Gris / Noir)"
+            conditionnement = "Cartouche 1 L"
+        elif "noir" in folded_all and ("mat" in folded_all or "sat" in folded_all or "bril" in folded_all):
+            ref_out = "34302 / 34342 / 34352"
+            designation = "Peinture aérosol Noir (Mat / Satiné / Brillant)"
+            conditionnement = "Aérosol 500 ml"
+        elif "structurant" in folded_all:
+            ref_out = "34502 / 34512"
+            designation = "Aérosol Structurant plastique (Noir / Gris foncé)"
+            conditionnement = "Aérosol 500 ml"
+    elif brand == "Starchem":
+        if "twinresp" in folded_all:
+            ref_out = "TWINRESP-LARGE"
+            designation = "Masque peinture jetable Gerson A1B1P2 (taille L)"
+            conditionnement = "Unité"
+        elif "padm-10v" in folded_all:
+            ref_out = "PADM-10V"
+            designation = "Masques poussières FFP2 avec valve Starchem"
+            conditionnement = "Boîte de 10"
+        elif "scd-1" in folded_all:
+            ref_out = "SCD-1"
+            designation = "Disque abrasif Strip-Clean Disc 100 mm"
+            conditionnement = "Unité"
+        elif "ppcup-385" in folded_all:
+            ref_out = "PPCUP-385"
+            designation = "Godets de mélange polypropylène 385 ml"
+            conditionnement = "Boîte de 200"
+        elif "ppcup-750" in folded_all:
+            ref_out = "PPCUP-750"
+            designation = "Godets de mélange polypropylène 750 ml"
+            conditionnement = "Boîte de 200"
+        elif "ppcup-1400" in folded_all:
+            ref_out = "PPCUP-1400"
+            designation = "Godets de mélange polypropylène 1400 ml"
+            conditionnement = "Boîte de 200"
+
+    # Photo resolution (curated crops & indexed photos)
+    direct_photos: list[tuple[bool, str]] = [
+        (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272_Vernis_2K_Kit_7_5L.png"),
+        (brand == "Qrefinish" and "50-400" in folded_all, "04_photos_plv_branding/photos_produits/q-refinish/colle plastique 50-400 qrefinish.jpg"),
+        (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303170_efficlear.jpg"),
+        (brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303146_clear_sublime.jpg"),
+        (brand == "Paintcar" and "garnissant sublime" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3302045.jpg"),
+        (brand == "Paintcar" and "global soft" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3301001_global_soft.jpg"),
+        (brand == "Starchem" and "twinresp" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/TWINRESP-LARGE.png"),
+        (brand == "Starchem" and "padm-10v" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/PADM-10V.png"),
+        (brand == "Starchem" and "scd-1" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/SCD-1.png"),
+        (brand == "Starchem" and "ppcup-385" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/PPCUP-385.png"),
+        (brand == "Starchem" and "ppcup-750" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/PPCUP-750.png"),
+        (brand == "Starchem" and "ppcup-1400" in folded_all, "04_photos_plv_branding/photos_produits/Starchem/PPCUP-1400.png"),
+        (brand == "Novol / Spectral" and "355" in folded_all, "04_photos_plv_branding/photos_produits/Spectral/crops/87111_spectral_355_appret_aerosol.png"),
+        (brand == "Novol / Spectral" and "34402" in folded_all, "04_photos_plv_branding/photos_produits/Spectral/crops/34402_spectral_primaire_aerosol.png"),
+        (brand == "Novol / Spectral" and "antigravillon" in folded_all and "aerosol" in folded_all, "04_photos_plv_branding/photos_produits/Spectral/crops/34202_spectral_antigravillon_aerosol.png"),
+        (brand == "Novol / Spectral" and "antigravillon" in folded_all and ("cartouche" in folded_all or "1 l" in folded_all), "04_photos_plv_branding/photos_produits/Spectral/crops/37831_spectral_antigravillon_1l.png"),
+        (brand == "Novol / Spectral" and "noir" in folded_all and ("mat" in folded_all or "sat" in folded_all or "bril" in folded_all), "04_photos_plv_branding/photos_produits/Spectral/crops/34352_spectral_noir_aerosol.png"),
+        (brand == "Novol / Spectral" and "structurant" in folded_all, "04_photos_plv_branding/photos_produits/Spectral/crops/34502_spectral_structurant_aerosol.png"),
+    ]
+    photo_path: Optional[str] = None
+    for cond_flag, rel_p in direct_photos:
+        if cond_flag and (commercial_root / rel_p).exists():
+            photo_path = rel_p
+            break
+    if photo_path is None and matched_prod and matched_prod.get("photo_path"):
+        if (commercial_root / matched_prod["photo_path"]).exists():
+            photo_path = matched_prod["photo_path"]
+
+    # Pricing calculation (NEVER invent a price, NEVER expose supplier buy price)
+    prix_tarif_ht: Optional[float] = explicit_tarif
+    prix_net_ht: Optional[float] = None
+    remise_pct = 0.0
+    remise_label = "PRIX NET"
+
+    if mode == "net" and value is not None:
+        prix_net_ht = round(value, 2)
+        remise_label = "PRIX NET"
+    elif mode == "discount" and value is not None:
+        remise_pct = round(value, 2)
+        remise_label = f"-{remise_pct:g} %"
+        if prix_tarif_ht is None and matched_prod and matched_prod.get("prix_ht") is not None:
+            prix_tarif_ht = round(float(matched_prod["prix_ht"]), 2)
+        if prix_tarif_ht is not None:
+            prix_net_ht = round(prix_tarif_ht * (1.0 - remise_pct / 100.0), 2)
+        else:
+            warning_msg = f"Prix tarif introuvable pour {brand} / {designation} ({remise_label})"
+    else:
+        warning_msg = f"Tarif/remise non reconnu pour {brand} / {designation}"
+
+    famille = classify_plaquette_family(type_label, f"{designation} {conditionnement}")
+    return (
+        {
+            "famille": famille,
+            "type_label": type_label,
+            "marque": brand,
+            "reference": ref_out,
+            "designation": designation,
+            "conditionnement": conditionnement,
+            "prix_ht": prix_tarif_ht,
+            "remise_client_pct": remise_pct,
+            "remise_label": remise_label,
+            "prix_propose_ht": prix_net_ht,
+            "quantite": 1.0,
+            "total_ligne_ht": prix_net_ht,
+            "photo_path": photo_path,
+            "ft_path": matched_prod.get("ft_path") if matched_prod else None,
+        },
+        warning_msg,
+    )
+
+
+def generate_proposal_from_excel(
+    excel_path: Path,
+    *,
+    client_name: str,
+    commercial_root: Path = DEFAULT_COMMERCIAL_DIR,
+    proposal_title: str = "Offre Commerciale Illustrée",
+    client_contact: str = "",
+    layout: str = "plaquette",
+    output_dir: Optional[Path] = None,
+    output_stem: Optional[str] = None,
+    conditions: Optional[Sequence[str]] = None,
+    issue_date: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Build a branded HTML + PDF proposal directly from a client product list Excel."""
+    import openpyxl
+
+    root = Path(commercial_root)
+    index_file = root / INDEX_FILENAME
+    index_data = (
+        json.loads(index_file.read_text(encoding="utf-8"))
+        if index_file.exists()
+        else index_commercial_resources(root)
+    )
+    index_products = list(index_data.get("products") or [])
+
+    wb = openpyxl.load_workbook(excel_path, data_only=True)
+    ws = wb.active
+    rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    wb.close()
+
+    header_row_idx = 0
+    for i, r in enumerate(rows[:10]):
+        joined = _fold(" ".join(str(x or "") for x in r))
+        if "marque" in joined and ("produit" in joined or "prix" in joined):
+            header_row_idx = i
+            break
+
+    products: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    for r in rows[header_row_idx + 1 :]:
+        if not r or all(x is None or str(x).strip() == "" for x in r[:7]):
+            continue
+        type_lbl = str(r[0] or "").strip() if len(r) > 0 else ""
+        raw_brand = str(r[1] or "").strip() if len(r) > 1 else ""
+        raw_prod = str(r[2] or "").strip() if len(r) > 2 else ""
+        raw_detail = str(r[3] or "").strip() if len(r) > 3 else ""
+        raw_tarif = r[5] if len(r) > 5 else None
+        raw_net = r[6] if len(r) > 6 else None
+
+        if not raw_prod and not raw_detail:
+            continue
+
+        explicit_tarif: Optional[float] = None
+        if isinstance(raw_tarif, (int, float)) and float(raw_tarif) > 0:
+            explicit_tarif = round(float(raw_tarif), 2)
+
+        mode, val = _parse_excel_price_or_discount(raw_net)
+        item, warn = _resolve_excel_line_against_index(
+            type_label=type_lbl,
+            raw_brand=raw_brand,
+            raw_prod=raw_prod,
+            raw_detail=raw_detail,
+            explicit_tarif=explicit_tarif,
+            mode=mode,
+            value=val,
+            index_products=index_products,
+            commercial_root=root,
+        )
+        products.append(item)
+        if warn:
+            warnings.append(warn)
+
+    logo_path = _resolve_logo_path(root, index_data)
+    now = issue_date or datetime.now()
+
+    if layout == "plaquette":
+        html_content = render_plaquette_html(
+            client_name=client_name,
+            proposal_title=proposal_title,
+            products=products,
+            commercial_root=root,
+            logo_path=logo_path,
+            client_contact=client_contact,
+            conditions=conditions,
+            issue_date=now,
+        )
+    else:
+        html_content = render_proposal_html(
+            client_name=client_name,
+            proposal_title=proposal_title,
+            products=products,
+            commercial_root=root,
+            logo_path=logo_path,
+            client_contact=client_contact,
+            conditions=conditions,
+            issue_date=now,
+        )
+
+    dest_dir = output_dir or (root / "05_propositions_clients" / _slugify(client_name))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = output_stem or f"Offre_{_slugify(client_name)}_{now.strftime('%Y-%m-%d')}"
+    html_path = dest_dir / f"{stem}.html"
+    pdf_path = dest_dir / f"{stem}.pdf"
+    html_path.write_text(html_content, encoding="utf-8")
+
+    pdf_engine = "reportlab"
+    if layout == "plaquette":
+        _render_plaquette_pdf_reportlab(
+            pdf_path=pdf_path,
+            client_name=client_name,
+            proposal_title=proposal_title,
+            products=products,
+            commercial_root=root,
+            logo_path=logo_path,
+            client_contact=client_contact,
+            conditions=conditions,
+            issue_date=now,
+        )
+    else:
+        _render_pdf_reportlab(
+            pdf_path=pdf_path,
+            client_name=client_name,
+            proposal_title=proposal_title,
+            products=products,
+            commercial_root=root,
+            logo_path=logo_path,
+            client_contact=client_contact,
+            conditions=conditions,
+            issue_date=now,
+        )
+
+    with_photo = sum(1 for p in products if p.get("photo_path"))
+    missing_photos = [f"{p['marque']} — {p['designation']}" for p in products if not p.get("photo_path")]
+    unresolved_prices = [f"{p['marque']} — {p['designation']}" for p in products if p.get("prix_propose_ht") is None]
+
+    return {
+        "client_name": client_name,
+        "layout": layout,
+        "products_count": len(products),
+        "with_photo": with_photo,
+        "photo_coverage": f"{with_photo} / {len(products)}",
+        "missing_photos": missing_photos,
+        "unresolved_prices": unresolved_prices,
+        "warnings": warnings,
+        "html_path": str(html_path),
+        "pdf_path": str(pdf_path),
+        "pdf_engine": pdf_engine,
+        "logo_used": str(logo_path) if logo_path else "inline_svg_apd",
+        "products": products,
+    }
+
+
 def generate_client_proposal(
     *,
     client_name: str,
@@ -659,6 +1535,7 @@ def generate_client_proposal(
     brand_rules: Optional[Mapping[str, Any]] = None,
     quantities: Optional[Mapping[str, float]] = None,
     conditions: Optional[Sequence[str]] = None,
+    layout: str = "table",
     output_dir: Optional[Path] = None,
     issue_date: Optional[datetime] = None,
 ) -> dict[str, Any]:
@@ -681,16 +1558,28 @@ def generate_client_proposal(
     logo_path = _resolve_logo_path(root, index_data)
     now = issue_date or datetime.now()
 
-    html_content = render_proposal_html(
-        client_name=client_name,
-        proposal_title=proposal_title,
-        products=products,
-        commercial_root=root,
-        logo_path=logo_path,
-        client_contact=client_contact,
-        conditions=conditions,
-        issue_date=now,
-    )
+    if layout == "plaquette":
+        html_content = render_plaquette_html(
+            client_name=client_name,
+            proposal_title=proposal_title,
+            products=products,
+            commercial_root=root,
+            logo_path=logo_path,
+            client_contact=client_contact,
+            conditions=conditions,
+            issue_date=now,
+        )
+    else:
+        html_content = render_proposal_html(
+            client_name=client_name,
+            proposal_title=proposal_title,
+            products=products,
+            commercial_root=root,
+            logo_path=logo_path,
+            client_contact=client_contact,
+            conditions=conditions,
+            issue_date=now,
+        )
 
     dest_dir = output_dir or (root / "05_propositions_clients")
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -701,13 +1590,8 @@ def generate_client_proposal(
     html_path.write_text(html_content, encoding="utf-8")
 
     pdf_engine = "reportlab"
-    try:
-        import weasyprint  # type: ignore[import-untyped]
-
-        weasyprint.HTML(string=html_content, base_url=str(root)).write_pdf(str(pdf_path))
-        pdf_engine = "weasyprint"
-    except Exception:
-        _render_pdf_reportlab(
+    if layout == "plaquette":
+        _render_plaquette_pdf_reportlab(
             pdf_path=pdf_path,
             client_name=client_name,
             proposal_title=proposal_title,
@@ -718,6 +1602,24 @@ def generate_client_proposal(
             conditions=conditions,
             issue_date=now,
         )
+    else:
+        try:
+            import weasyprint  # type: ignore[import-untyped]
+
+            weasyprint.HTML(string=html_content, base_url=str(root)).write_pdf(str(pdf_path))
+            pdf_engine = "weasyprint"
+        except Exception:
+            _render_pdf_reportlab(
+                pdf_path=pdf_path,
+                client_name=client_name,
+                proposal_title=proposal_title,
+                products=products,
+                commercial_root=root,
+                logo_path=logo_path,
+                client_contact=client_contact,
+                conditions=conditions,
+                issue_date=now,
+            )
 
     total_ht = round(
         sum(float(p["total_ligne_ht"]) for p in products if p.get("total_ligne_ht") is not None),
@@ -774,6 +1676,8 @@ def generate_proposal_from_profile(
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, default=None, help="Chemin d'un profil YAML client.")
+    parser.add_argument("--from-excel", type=Path, default=None, help="Excel liste produits client.")
+    parser.add_argument("--layout", choices=("table", "plaquette"), default="table", help="Mise en page (table | plaquette).")
     parser.add_argument("--client", default="", help="Nom du client destinataire.")
     parser.add_argument("--contact", default="", help="Contact client (optionnel).")
     parser.add_argument("--title", default="Proposition Tarifaire", help="Titre du document.")
@@ -782,9 +1686,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--discount", type=float, default=0.0, help="Remise client additionnelle (%).")
     parser.add_argument("--root", type=Path, default=DEFAULT_COMMERCIAL_DIR, help="Dossier APD_COMMERCIAL_DIR.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Dossier de sortie.")
+    parser.add_argument("--output-stem", default=None, help="Nom de fichier sans extension.")
     args = parser.parse_args(argv)
 
-    if args.profile:
+    if args.from_excel:
+        if not args.client:
+            parser.error("--client est requis avec --from-excel.")
+        result = generate_proposal_from_excel(
+            args.from_excel,
+            client_name=args.client,
+            commercial_root=args.root,
+            proposal_title=args.title,
+            client_contact=args.contact,
+            layout=args.layout,
+            output_dir=args.output_dir,
+            output_stem=args.output_stem,
+        )
+    elif args.profile:
         result = generate_proposal_from_profile(
             args.profile,
             commercial_root=args.root,
@@ -792,7 +1710,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     else:
         if not args.client:
-            parser.error("--client est requis si --profile n'est pas fourni.")
+            parser.error("--client est requis si --profile ou --from-excel n'est pas fourni.")
         refs = [r.strip() for r in args.refs.split(",") if r.strip()] if args.refs else None
         result = generate_client_proposal(
             client_name=args.client,
@@ -802,9 +1720,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             proposal_title=args.title,
             client_contact=args.contact,
             extra_discount_pct=args.discount,
+            layout=args.layout,
             output_dir=args.output_dir,
         )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    out_summary = {k: v for k, v in result.items() if k != "products"}
+    print(json.dumps(out_summary, indent=2, ensure_ascii=False))
     return 0
 
 

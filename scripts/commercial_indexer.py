@@ -661,6 +661,9 @@ def index_commercial_resources(
             if file_path.name.startswith("~$"):
                 files_ignored.append(f"{rel} (fichier temporaire Office)")
                 continue
+            if "propo a faire" in _fold(file_path.name) or "liste de produits" in _fold(file_path.name):
+                files_ignored.append(f"{rel} (liste proposition client — hors tarif)")
+                continue
 
             ext = file_path.suffix.lower()
             if file_path.name.endswith("_web_catalog.json"):
