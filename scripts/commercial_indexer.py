@@ -477,6 +477,111 @@ def _find_best_asset(
     return best_path
 
 
+def _distinctive_name_tokens(text: str) -> set[str]:
+    stop = {
+        "de", "du", "la", "le", "les", "et", "en", "pour", "avec", "sans", "sur",
+        "spectral", "novol", "paintcar", "vernis", "mastic", "masilla", "primaire",
+        "appret", "durcisseur", "diluant", "hs", "uhs", "vhs", "2k", "1k", "kit",
+        "aerosol", "spray", "base", "blanc", "gris", "noir", "beige", "white", "grey",
+        "black", "fast", "slow", "standard", "pro", "plus", "extra", "light", "soft",
+    }
+    tokens = set(re.findall(r"[a-z0-9]{3,}", _fold(text)))
+    return {t for t in tokens if t not in stop}
+
+
+def _load_web_catalog_manifests(
+    commercial_root: Path,
+    files_read: list[str],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, list[tuple[set[str], str, dict[str, Any]]]]]:
+    """Load all ``*_web_catalog.json`` manifests for ref and name-based photo/FT enrichment."""
+    by_ref: dict[tuple[str, str], dict[str, Any]] = {}
+    by_brand_name: dict[str, list[tuple[set[str], str, dict[str, Any]]]] = {}
+
+    suppliers_dir = commercial_root / "01_tarifs_fournisseurs"
+    if not suppliers_dir.exists():
+        return by_ref, by_brand_name
+
+    for mf_path in sorted(suppliers_dir.rglob("*_web_catalog.json")):
+        if is_excluded_path(mf_path, commercial_root):
+            continue
+        try:
+            data = json.loads(mf_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rel = str(mf_path.relative_to(commercial_root)).replace("\\", "/")
+        files_read.append(rel)
+
+        manifest_brand = normalize_brand(str(data.get("brand") or mf_path.parent.name))
+        for item in data.get("products") or []:
+            if not isinstance(item, dict):
+                continue
+            item_brand = normalize_brand(str(item.get("brand") or manifest_brand))
+            norm_b = _norm_token(item_brand)
+
+            refs: list[str] = []
+            if item.get("reference"):
+                refs.append(str(item["reference"]))
+            for r in item.get("references") or []:
+                if r:
+                    refs.append(str(r))
+            for r in refs:
+                nr = _norm_token(r)
+                if nr:
+                    by_ref[(norm_b, nr)] = item
+
+            name = str(item.get("name") or "")
+            slug = str(item.get("slug") or "")
+            toks = _distinctive_name_tokens(f"{name} {slug.replace('-', ' ')}")
+            if toks:
+                by_brand_name.setdefault(norm_b, []).append((toks, _fold(name), item))
+
+    return by_ref, by_brand_name
+
+
+def _match_web_catalog_entry(
+    prod: dict[str, Any],
+    by_ref: dict[tuple[str, str], dict[str, Any]],
+    by_brand_name: dict[str, list[tuple[set[str], str, dict[str, Any]]]],
+) -> Optional[dict[str, Any]]:
+    norm_b = _norm_token(prod.get("marque") or "")
+    norm_r = _norm_token(prod.get("reference") or "")
+    if (norm_b, norm_r) in by_ref:
+        return by_ref[(norm_b, norm_r)]
+
+    candidates = by_brand_name.get(norm_b) or []
+    if not candidates:
+        return None
+
+    desig_folded = _fold(prod.get("designation") or "")
+    desig_toks = _distinctive_name_tokens(f"{prod.get('designation', '')} {prod.get('reference', '')}")
+    if not desig_toks:
+        return None
+
+    best_score = 0.0
+    best_item: Optional[dict[str, Any]] = None
+    for web_toks, web_name_folded, item in candidates:
+        # Exact full product name containment (strongest name match)
+        if web_name_folded and len(web_name_folded) >= 5 and web_name_folded in desig_folded:
+            score = 1.0 + len(web_name_folded) / 100.0
+        else:
+            inter = desig_toks & web_toks
+            if not inter:
+                continue
+            # Require at least one numeric model code OR >= 2 distinctive tokens OR single unique >= 6-char word
+            has_num = any(any(ch.isdigit() for ch in t) for t in inter)
+            has_long_unique = any(len(t) >= 6 for t in inter)
+            if not (has_num or len(inter) >= 2 or (has_long_unique and len(web_toks) <= 2)):
+                continue
+            score = len(inter) / max(len(web_toks), 1)
+            if has_num:
+                score += 0.35
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    return best_item if best_score >= 0.65 else None
+
+
 def _inspect_pdf_catalogue(pdf_path: Path, commercial_root: Path) -> dict[str, Any]:
     rel = str(pdf_path.relative_to(commercial_root)).replace("\\", "/")
     parts = pdf_path.relative_to(commercial_root).parts
@@ -558,6 +663,8 @@ def index_commercial_resources(
                 continue
 
             ext = file_path.suffix.lower()
+            if file_path.name.endswith("_web_catalog.json"):
+                continue
             if ext == ".pdf":
                 catalogues_pdf.append(_inspect_pdf_catalogue(file_path, root))
                 files_read.append(rel)
@@ -605,6 +712,9 @@ def index_commercial_resources(
                 catalogues_pdf.append(_inspect_pdf_catalogue(pdf_path, root))
                 files_read.append(str(pdf_path.relative_to(root)).replace("\\", "/"))
 
+    # 4. Load *_web_catalog.json manifests (Paintcar, Spectral, etc.)
+    web_by_ref, web_by_brand_name = _load_web_catalog_manifests(root, files_read)
+
     products = sorted(
         merged.values(),
         key=lambda p: (_fold(p["marque"]), _fold(p["reference"])),
@@ -614,29 +724,51 @@ def index_commercial_resources(
     with_ft = 0
     with_fds = 0
     by_brand: dict[str, int] = {}
+    by_brand_detail: dict[str, dict[str, int]] = {}
 
     for prod in products:
-        by_brand[prod["marque"]] = by_brand.get(prod["marque"], 0) + 1
+        brand = prod["marque"]
+        by_brand[brand] = by_brand.get(brand, 0) + 1
+        bdet = by_brand_detail.setdefault(brand, {"products": 0, "with_photo": 0, "with_ft": 0})
+        bdet["products"] += 1
 
-        photo = _find_best_asset(prod["reference"], prod["marque"], photo_assets)
-        if photo is not None:
-            prod["photo_path"] = str(photo.relative_to(root)).replace("\\", "/")
+        # First enrich from web catalog manifests (exact ref or strong name match)
+        web_match = _match_web_catalog_entry(prod, web_by_ref, web_by_brand_name)
+        if web_match is not None:
+            if web_match.get("photo_path") and (root / web_match["photo_path"]).exists():
+                prod["photo_path"] = web_match["photo_path"]
+            if web_match.get("ft_path") and (root / web_match["ft_path"]).exists():
+                prod["ft_path"] = web_match["ft_path"]
+            if web_match.get("source_url"):
+                prod["web_url"] = web_match["source_url"]
+
+        if not prod.get("photo_path"):
+            photo = _find_best_asset(prod["reference"], brand, photo_assets)
+            if photo is not None:
+                prod["photo_path"] = str(photo.relative_to(root)).replace("\\", "/")
+
+        if prod.get("photo_path"):
             with_photo += 1
+            bdet["with_photo"] += 1
 
-        ft = _find_best_asset(
-            prod["reference"],
-            prod["marque"],
-            doc_assets,
-            prefer_keyword="ft",
-            avoid_keyword="fds",
-        )
-        if ft is not None:
-            prod["ft_path"] = str(ft.relative_to(root)).replace("\\", "/")
+        if not prod.get("ft_path"):
+            ft = _find_best_asset(
+                prod["reference"],
+                brand,
+                doc_assets,
+                prefer_keyword="ft",
+                avoid_keyword="fds",
+            )
+            if ft is not None:
+                prod["ft_path"] = str(ft.relative_to(root)).replace("\\", "/")
+
+        if prod.get("ft_path"):
             with_ft += 1
+            bdet["with_ft"] += 1
 
         fds = _find_best_asset(
             prod["reference"],
-            prod["marque"],
+            brand,
             doc_assets,
             prefer_keyword="fds",
         )
@@ -645,13 +777,16 @@ def index_commercial_resources(
             with_fds += 1
 
     payload = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "commercial_root": str(root),
         "excluded_directories": sorted(EXCLUDED_DIR_NAMES),
         "stats": {
             "total_products": len(products),
             "by_brand": dict(sorted(by_brand.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "by_brand_detail": dict(
+                sorted(by_brand_detail.items(), key=lambda kv: (-kv[1]["products"], kv[0]))
+            ),
             "with_photo": with_photo,
             "with_ft": with_ft,
             "with_fds": with_fds,
