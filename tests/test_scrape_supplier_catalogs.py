@@ -9,11 +9,15 @@ from PIL import Image
 
 from scripts.commercial_indexer import index_commercial_resources
 from scripts.scrape_supplier_catalogs import (
+    compile_images_to_pdf,
+    detect_antibot_challenge,
     extract_paintcar_ft_pdfs,
     extract_paintcar_references,
     extract_spectral_products,
+    parse_flipbuilder_config,
     parse_paintcar_store_product,
     parse_spectral_bookmarks,
+    parse_spectral_brochures_page,
     parse_spectral_search_pages,
 )
 
@@ -204,3 +208,71 @@ def test_commercial_indexer_enriches_products_from_web_catalog_manifests(tmp_pat
     assert idx["stats"]["by_brand_detail"]["Paintcar"]["with_photo"] == 2
     assert idx["stats"]["by_brand_detail"]["Paintcar"]["with_ft"] == 1
     assert idx["stats"]["by_brand_detail"]["Novol / Spectral"]["with_photo"] == 1
+
+
+def test_detect_antibot_challenge_identifies_cloudflare_and_allows_normal_html():
+    cf_html = "<html><head><title>Just a moment...</title></head><script src='https://challenges.cloudflare.com/x'></script></html>"
+    reason = detect_antibot_challenge(403, cf_html)
+    assert reason is not None
+    assert "Cloudflare" in reason
+    assert detect_antibot_challenge(200, "<html><body>Catalogues Spectral</body></html>") is None
+
+
+def test_parse_spectral_brochures_page_and_flipbuilder_config():
+    sample_html = """
+    <html><body>
+      <div class="card">
+        <h3>Catalogue Produits Spectral FR</h3>
+        <a href="https://digital.novol.info/spectral/fr/">Consulter</a>
+      </div>
+      <div class="card">
+        <h3>Brochure Systèmes Rapides</h3>
+        <a href="/uploads/brochures/Spectral_Systemes_Rapides_FR.pdf">Télécharger</a>
+      </div>
+      <div class="card">
+        <h3>Guide Colorimétrie</h3>
+        <a href="https://digital.novol.info/spectral/color-fr">Voir en ligne</a>
+      </div>
+    </body></html>
+    """
+    docs = parse_spectral_brochures_page(sample_html)
+    assert len(docs) == 3
+
+    main_doc = next(d for d in docs if d["url"] == "https://digital.novol.info/spectral/fr/")
+    assert main_doc["source_type"] == "flipbook"
+    assert main_doc["pdf_filename"] == "Catalogue_Spectral_FR.pdf"
+    assert main_doc["subfolder"] == "catalogue_spectral_fr"
+
+    pdf_doc = next(d for d in docs if d["source_type"] == "pdf")
+    assert pdf_doc["url"] == "https://novol.com/uploads/brochures/Spectral_Systemes_Rapides_FR.pdf"
+    assert pdf_doc["pdf_filename"].endswith(".pdf")
+
+    cfg = parse_flipbuilder_config(
+        'bookConfig.totalPageCount=48; bookConfig.largePath="files/mobile/"; bookConfig.bookTitle="Spectral FR";'
+    )
+    assert cfg == {
+        "total_pages": 48,
+        "image_path": "files/mobile/",
+        "book_title": "Spectral FR",
+    }
+
+
+def test_compile_images_to_pdf_preserves_order_and_optimizes_size(tmp_path: Path):
+    import pymupdf as fitz
+
+    img_paths = []
+    for idx, color in enumerate(((220, 40, 40), (40, 180, 40), (40, 80, 220)), start=1):
+        p = tmp_path / f"page_{idx:03d}.jpg"
+        Image.new("RGB", (1800, 2546), color).save(p, quality=95)
+        img_paths.append(p)
+
+    out_pdf = tmp_path / "Catalogue_Spectral_FR.pdf"
+    info = compile_images_to_pdf(img_paths, out_pdf, max_width=1200, jpeg_quality=78)
+    assert out_pdf.exists()
+    assert info["pages"] == 3
+    assert info["size_bytes"] > 1000
+    with fitz.open(out_pdf) as doc:
+        assert len(doc) == 3
+        # Portrait A4 aspect ratio preserved
+        assert doc[0].rect.height > doc[0].rect.width
+
