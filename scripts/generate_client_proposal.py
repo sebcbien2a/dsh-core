@@ -1630,13 +1630,23 @@ def _resolve_excel_line_against_index(
     remise_label = "PRIX NET"
     price_note = ""
 
-    # Commercial offer overrides explicitly validated for Clinic Auto v5
+    # Commercial offer overrides explicitly validated for Clinic Auto v6
     if brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all:
         # 3303146 CLEAR SUBLIME 5 L (217.38) + 2 x 3303147 C4000 1 L (2 x 58.41 = 116.82) = 334.20 EUR HT
         prix_tarif_ht = 334.20
         prix_net_ht = 170.00
         remise_pct = 49.0
         remise_label = "-49 %"
+    elif brand == "Qrefinish" and "272" in folded_all and "vernis" in folded_all:
+        prix_tarif_ht = 190.00
+        prix_net_ht = 135.00
+        remise_pct = 29.0
+        remise_label = "-29 %"
+    elif brand == "Paintcar" and "efficlear" in folded_all:
+        prix_tarif_ht = 326.00
+        prix_net_ht = 153.00
+        remise_pct = 53.0
+        remise_label = "-53 %"
     elif brand == "Paintcar" and ("3303124" in folded_all or "desengrasante" in folded_all or "degraissant" in folded_all):
         prix_tarif_ht = 95.02
         prix_net_ht = 45.00
