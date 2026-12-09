@@ -738,6 +738,7 @@ def render_plaquette_html(
     )
 
     def _render_section(fam: str, items: list[dict[str, Any]]) -> str:
+        is_full_width = fam == "Apprêts & Vernis" or any(p.get("secondary_photo_path") for p in items)
         cards: list[str] = []
         for p in items:
             photo_html = '<div class="p-thumb-empty">Visuel à venir</div>'
@@ -745,6 +746,15 @@ def render_plaquette_html(
                 uri = _image_to_data_uri(commercial_root / p["photo_path"], max_size=(240, 240))
                 if uri:
                     photo_html = f'<img class="p-thumb" src="{uri}" alt="{html.escape(str(p.get("designation", "")))}" />'
+
+            sec_photo_html = ""
+            if p.get("secondary_photo_path"):
+                uri2 = _image_to_data_uri(commercial_root / p["secondary_photo_path"], max_size=(200, 200))
+                if uri2:
+                    sec_photo_html = (
+                        '<span class="kit-plus">+</span>'
+                        f'<div class="p-media p-media-sec"><img class="p-thumb" src="{uri2}" alt="Durcisseur" /></div>'
+                    )
 
             rem_label = str(p.get("remise_label") or "PRIX NET")
             is_discount = rem_label.startswith("-")
@@ -766,9 +776,10 @@ def render_plaquette_html(
             cond_txt = str(p.get("conditionnement") or "").strip()
             cond_html = f'<div class="p-cond">{html.escape(cond_txt)}</div>' if cond_txt else ""
 
+            card_cls = "p-card p-card-full" if is_full_width else "p-card"
             cards.append(
-                '<div class="p-card">'
-                f'  <div class="p-media">{photo_html}</div>'
+                f'<div class="{card_cls}">'
+                f'  <div class="p-media-group"><div class="p-media">{photo_html}</div>{sec_photo_html}</div>'
                 '  <div class="p-body">'
                 '    <div class="p-top">'
                 f'      <span class="p-brand">{html.escape(str(p.get("marque", "")).upper())}</span>'
@@ -784,11 +795,12 @@ def render_plaquette_html(
                 '</div>'
             )
 
+        grid_cls = "cards-grid cards-grid-1" if is_full_width else "cards-grid"
         return (
             '<section class="fam-section">'
             f'  <div class="fam-header"><span>{html.escape(fam)}</span>'
             f'  <span class="fam-count">{len(items)} produit(s)</span></div>'
-            f'  <div class="cards-grid">{"".join(cards)}</div>'
+            f'  <div class="{grid_cls}">{"".join(cards)}</div>'
             '</section>'
         )
 
@@ -887,15 +899,20 @@ def render_plaquette_html(
   }}
   .fam-count {{ font-size: 12px; font-weight: 600; color: #BAE6FD; text-transform: none; }}
   .cards-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }}
+  .cards-grid-1 {{ grid-template-columns: 1fr; gap: 12px; }}
   .p-card {{
     display: flex; gap: 13px; border: 1.2px solid {APD_BRAND['border_hex']};
     border-radius: 9px; padding: 12px 13px; background: #FFFFFF;
     align-items: center; break-inside: avoid;
   }}
+  .p-card-full {{ padding: 13px 16px; gap: 18px; }}
+  .p-media-group {{ display: flex; align-items: center; gap: 8px; flex-shrink: 0; }}
+  .kit-plus {{ font-size: 20px; font-weight: 800; color: {APD_BRAND['accent_hex']}; line-height: 1; }}
   .p-media {{
     width: 108px; height: 108px; flex: 0 0 108px; display: flex; align-items: center;
     justify-content: center; border: 1px solid #E2E8F0; border-radius: 7px; background: #FFFFFF; padding: 4px;
   }}
+  .p-media-sec {{ width: 88px; height: 96px; flex: 0 0 88px; }}
   .p-thumb {{ max-width: 100px; max-height: 100px; object-fit: contain; }}
   .p-thumb-empty {{ font-size: 10px; color: #94A3B8; text-align: center; }}
   .p-body {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }}
@@ -1039,6 +1056,81 @@ def _render_plaquette_pdf_reportlab(
         title=f"{proposal_title} - {client_name}",
         author=APD_BRAND["company_name"],
     )
+
+    def _load_rl_thumb(photo_rel: Optional[str], box_mm: float) -> Any:
+        if photo_rel:
+            img_file = commercial_root / photo_rel
+            if img_file.exists() and img_file.suffix.lower() != ".svg":
+                try:
+                    im_rgb = _open_rgb_on_white(img_file, max_size=(280, 280))
+                    w_px, h_px = im_rgb.size
+                    scale = min((box_mm * mm) / max(w_px, 1), (box_mm * mm) / max(h_px, 1))
+                    buf = io.BytesIO()
+                    im_rgb.save(buf, format="PNG")
+                    buf.seek(0)
+                    return RLImage(buf, width=w_px * scale, height=h_px * scale)
+                except Exception:
+                    pass
+        return Paragraph("<font color='#94A3B8' size='7.5'>Visuel<br/>à venir</font>", s_small)
+
+    s_plus = ParagraphStyle("PlPlus", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=14, textColor=accent, alignment=1)
+    s_price_right = ParagraphStyle("PlPriceR", parent=styles["Normal"], fontSize=10, leading=14, alignment=2, textColor=primary)
+
+    def _build_full_width_kit_card(p: dict[str, Any]) -> Table:
+        thumb1 = _load_rl_thumb(p.get("photo_path"), 30)
+        thumb2 = _load_rl_thumb(p.get("secondary_photo_path"), 26) if p.get("secondary_photo_path") else ""
+        plus_cell = Paragraph("+", s_plus) if p.get("secondary_photo_path") else ""
+
+        marque = html.escape(str(p.get("marque", "")).upper())
+        ref = html.escape(str(p.get("reference", "")).strip())
+        ref_part = f" <font color='#475569' size='8.5'>• Réf. {ref}</font>" if ref else ""
+        desig = html.escape(str(p.get("designation", "")))
+        cond = html.escape(str(p.get("conditionnement", "")).strip())
+        cond_part = f"<br/><font color='#475569' size='8.6'>{cond}</font>" if cond else ""
+
+        info_p = Paragraph(
+            f"<font color='#0088B8' size='9'><b>{marque}</b></font>{ref_part}<br/>"
+            f"<font size='10.5'><b>{desig}</b></font>{cond_part}",
+            s_card_lg,
+        )
+
+        rem_label = str(p.get("remise_label") or "PRIX NET")
+        is_disc = rem_label.startswith("-")
+        badge_color = "#16A34A" if is_disc else "#0F2A4A"
+        badge_txt = html.escape(rem_label if is_disc else "PRIX NET")
+
+        old_line = ""
+        if is_disc and p.get("prix_ht") is not None:
+            old_line = f"<font color='#94A3B8' size='9'><strike>{_fmt_eur(p.get('prix_ht'))} HT</strike></font><br/>"
+        net_line = (
+            f"<font size='13.5' color='#0F2A4A'><b>{_fmt_eur(p.get('prix_propose_ht'))} HT</b></font>"
+            if p.get("prix_propose_ht") is not None
+            else "<font color='#B45309'><b>Tarif à confirmer</b></font>"
+        )
+        price_p = Paragraph(
+            f"<font color='{badge_color}' size='9'><b>[{badge_txt}]</b></font><br/>"
+            f"{old_line}{net_line}",
+            s_price_right,
+        )
+
+        row_cells = [thumb1, plus_cell, thumb2, info_p, price_p]
+        card = Table([row_cells], colWidths=[31 * mm, 6 * mm, 27 * mm, 82 * mm, 40 * mm])
+        card.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.75, border),
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("ALIGN", (0, 0), (2, 0), "CENTER"),
+                    ("ALIGN", (4, 0), (4, 0), "RIGHT"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5.5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5.5),
+                ]
+            )
+        )
+        return card
 
     def _build_card(p: dict[str, Any], *, compact: bool = False) -> Table:
         img_box_mm = 25 if compact else 32
@@ -1186,25 +1278,32 @@ def _render_plaquette_pdf_reportlab(
             story.append(fam_bar)
             story.append(Spacer(1, 2.5 * mm))
 
-            grid_rows: list[list[Any]] = []
-            for i in range(0, len(items), 2):
-                c1 = _build_card(items[i], compact=use_compact)
-                c2 = _build_card(items[i + 1], compact=use_compact) if i + 1 < len(items) else ""
-                grid_rows.append([c1, c2])
+            is_full_width_fam = fam == "Apprêts & Vernis" or any(p.get("secondary_photo_path") for p in items)
+            if is_full_width_fam:
+                for it_idx, it in enumerate(items):
+                    story.append(_build_full_width_kit_card(it))
+                    if it_idx + 1 < len(items):
+                        story.append(Spacer(1, 2.8 * mm))
+            else:
+                grid_rows: list[list[Any]] = []
+                for i in range(0, len(items), 2):
+                    c1 = _build_card(items[i], compact=use_compact)
+                    c2 = _build_card(items[i + 1], compact=use_compact) if i + 1 < len(items) else ""
+                    grid_rows.append([c1, c2])
 
-            grid_tbl = Table(grid_rows, colWidths=[93 * mm, 93 * mm])
-            grid_tbl.setStyle(
-                TableStyle(
-                    [
-                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
-                        ("RIGHTPADDING", (0, 0), (-1, -1), 1.5),
-                        ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-                    ]
+                grid_tbl = Table(grid_rows, colWidths=[93 * mm, 93 * mm])
+                grid_tbl.setStyle(
+                    TableStyle(
+                        [
+                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 1.5),
+                            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+                        ]
+                    )
                 )
-            )
-            story.append(grid_tbl)
+                story.append(grid_tbl)
             if fam_i + 1 < len(fams_on_page):
                 story.append(Spacer(1, 6 * mm))
 
@@ -1280,7 +1379,10 @@ def _resolve_excel_line_against_index(
 
     # Explicit business correction: GARNISSANT 444 at 62 EUR HT is QREFINISH Kit Q 40-444 (4,375 L)
     if "garnissant 444" in folded_all or ("444" in folded_all and "appret" in folded_all):
-        photo_rel = "04_photos_plv_branding/photos_produits/Qrefinish/40-444_High_Build_Primer_Kit.png"
+        p1 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444_Primer_Cans.png"
+        if not (commercial_root / p1).exists():
+            p1 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444_High_Build_Primer_Kit.png"
+        p2 = "04_photos_plv_branding/photos_produits/Qrefinish/40-444H_Hardener.png"
         return (
             {
                 "famille": "Apprêts & Vernis",
@@ -1295,7 +1397,8 @@ def _resolve_excel_line_against_index(
                 "prix_propose_ht": round(value, 2) if value is not None else 62.0,
                 "quantite": 1.0,
                 "total_ligne_ht": round(value, 2) if value is not None else 62.0,
-                "photo_path": photo_rel if (commercial_root / photo_rel).exists() else None,
+                "photo_path": p1 if (commercial_root / p1).exists() else None,
+                "secondary_photo_path": p2 if (commercial_root / p2).exists() else None,
                 "ft_path": None,
             },
             None,
@@ -1402,8 +1505,8 @@ def _resolve_excel_line_against_index(
             conditionnement = "Aérosol 500 ml"
         elif "structurant" in folded_all:
             ref_out = "34502 / 34512"
-            designation = "Aérosol Structurant plastique (Noir / Gris foncé)"
-            conditionnement = "Aérosol 500 ml"
+            designation = "Aérosol Structurant plastique Novol / Spectral"
+            conditionnement = "Aérosol 500 ml — Existe en noir et en gris foncé"
     elif brand == "Starchem":
         if "twinresp" in folded_all:
             ref_out = "TWINRESP-LARGE"
@@ -1430,8 +1533,9 @@ def _resolve_excel_line_against_index(
             designation = "Godets de mélange polypropylène 1400 ml"
             conditionnement = "Boîte de 200"
 
-    # Photo resolution (curated crops & indexed photos)
+    # Photo resolution (curated crops & indexed photos) + secondary hardener photo for Page 1 kits
     direct_photos: list[tuple[bool, str]] = [
+        (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272_Clearcoat_5L.png"),
         (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272_Vernis_2K_Kit_7_5L.png"),
         (brand == "Qrefinish" and "50-400" in folded_all, "04_photos_plv_branding/photos_produits/q-refinish/colle plastique 50-400 qrefinish.jpg"),
         (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303170_efficlear.jpg"),
@@ -1451,6 +1555,12 @@ def _resolve_excel_line_against_index(
         (brand == "Novol / Spectral" and "noir" in folded_all and ("mat" in folded_all or "sat" in folded_all or "bril" in folded_all), "04_photos_plv_branding/photos_produits/Spectral/crops/34352_spectral_noir_aerosol.png"),
         (brand == "Novol / Spectral" and "structurant" in folded_all, "04_photos_plv_branding/photos_produits/Spectral/crops/34502_spectral_structurant_aerosol.png"),
     ]
+    secondary_photos: list[tuple[bool, str]] = [
+        (brand == "Paintcar" and "garnissant sublime" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg"),
+        (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303001.jpg"),
+        (brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg"),
+        (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272H_Hardener_2_5L.png"),
+    ]
     photo_path: Optional[str] = None
     for cond_flag, rel_p in direct_photos:
         if cond_flag and (commercial_root / rel_p).exists():
@@ -1460,7 +1570,13 @@ def _resolve_excel_line_against_index(
         if (commercial_root / matched_prod["photo_path"]).exists():
             photo_path = matched_prod["photo_path"]
 
-    # Pricing calculation (NEVER invent a price, NEVER expose supplier buy price)
+    secondary_photo_path: Optional[str] = None
+    for cond_flag, rel_p in secondary_photos:
+        if cond_flag and (commercial_root / rel_p).exists():
+            secondary_photo_path = rel_p
+            break
+
+    # Pricing calculation (NEVER invent a price, NEVER expose supplier EXW buy price)
     prix_tarif_ht: Optional[float] = explicit_tarif
     prix_net_ht: Optional[float] = None
     remise_pct = 0.0
@@ -1469,6 +1585,29 @@ def _resolve_excel_line_against_index(
     if mode == "net" and value is not None:
         prix_net_ht = round(value, 2)
         remise_label = "PRIX NET"
+        # For Paintcar kits with verified public catalogue component prices in 00_INDEX_COMMERCIAL.json,
+        # compute real Kit Tariff HT = sum(components) and real discount badge (never using EXW buy prices).
+        if brand == "Paintcar":
+            def _idx_price(ref_code: str) -> Optional[float]:
+                for pp in brand_prods:
+                    if str(pp.get("reference", "")).strip() == ref_code and pp.get("prix_ht") is not None:
+                        return float(pp["prix_ht"])
+                return None
+
+            kit_tarif: Optional[float] = None
+            if "garnissant sublime" in folded_all:
+                p_main, p_hard = _idx_price("3302045"), _idx_price("3303090")
+                if p_main is not None and p_hard is not None:
+                    kit_tarif = round(p_main + p_hard, 2)
+            elif "sublime" in folded_all and "vernis" in folded_all:
+                p_main, p_hard = _idx_price("3303146"), _idx_price("3303057")
+                if p_main is not None and p_hard is not None:
+                    kit_tarif = round(p_main + 2.0 * p_hard, 2)
+
+            if kit_tarif is not None and kit_tarif > prix_net_ht:
+                prix_tarif_ht = kit_tarif
+                remise_pct = round(((kit_tarif - prix_net_ht) / kit_tarif) * 100.0)
+                remise_label = f"-{int(remise_pct)} %"
     elif mode == "discount" and value is not None:
         remise_pct = round(value, 2)
         remise_label = f"-{remise_pct:g} %"
@@ -1497,6 +1636,7 @@ def _resolve_excel_line_against_index(
             "quantite": 1.0,
             "total_ligne_ht": prix_net_ht,
             "photo_path": photo_path,
+            "secondary_photo_path": secondary_photo_path,
             "ft_path": matched_prod.get("ft_path") if matched_prod else None,
         },
         warning_msg,
