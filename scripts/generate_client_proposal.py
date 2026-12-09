@@ -1509,7 +1509,7 @@ def _resolve_excel_line_against_index(
     elif brand == "Paintcar" and "garnissant sublime" in folded_all:
         ref_out = "3302045"
         designation = "Apprêt garnissant Primer Sublime Paintcar"
-        conditionnement = "Kit apprêt 3 L + durcisseur 1 L — Existe en noir, blanc et gris"
+        conditionnement = "Kit apprêt + durcisseur — Existe en noir, blanc et gris"
     elif brand == "Paintcar" and "efficlear" in folded_all:
         ref_out = "3303170"
         designation = "Vernis EFFICLEAR Paintcar"
@@ -1601,10 +1601,10 @@ def _resolve_excel_line_against_index(
         (brand == "Novol / Spectral" and "structurant" in folded_all, "04_photos_plv_branding/photos_produits/Spectral/crops/34502_spectral_structurant_aerosol.png"),
     ]
     secondary_photos: list[tuple[bool, str, float]] = [
-        (brand == "Paintcar" and "garnissant sublime" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg", 0.78),
-        (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303001.jpg", 0.72),
-        (brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg", 0.80),
-        (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272H_Hardener_2_5L.png", 0.72),
+        (brand == "Paintcar" and "garnissant sublime" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303053.jpg", 0.48),
+        (brand == "Paintcar" and "efficlear" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303001.jpg", 0.68),
+        (brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all, "04_photos_plv_branding/photos_produits/Paintcar/3303147_C4000_2x1L.png", 0.58),
+        (brand == "Qrefinish" and "272" in folded_all, "04_photos_plv_branding/photos_produits/Qrefinish/70-272H_Hardener_2_5L.png", 0.68),
     ]
     photo_path: Optional[str] = None
     for cond_flag, rel_p in direct_photos:
@@ -1630,12 +1630,13 @@ def _resolve_excel_line_against_index(
     remise_label = "PRIX NET"
     price_note = ""
 
-    # Commercial offer overrides explicitly validated for Clinic Auto v4
+    # Commercial offer overrides explicitly validated for Clinic Auto v5
     if brand == "Paintcar" and "sublime" in folded_all and "vernis" in folded_all:
-        prix_tarif_ht = 190.00
-        prix_net_ht = 135.00
-        remise_pct = 29.0
-        remise_label = "-29 %"
+        # 3303146 CLEAR SUBLIME 5 L (217.38) + 2 x 3303147 C4000 1 L (2 x 58.41 = 116.82) = 334.20 EUR HT
+        prix_tarif_ht = 334.20
+        prix_net_ht = 170.00
+        remise_pct = 49.0
+        remise_label = "-49 %"
     elif brand == "Paintcar" and ("3303124" in folded_all or "desengrasante" in folded_all or "degraissant" in folded_all):
         prix_tarif_ht = 95.02
         prix_net_ht = 45.00
