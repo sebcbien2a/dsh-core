@@ -97,3 +97,45 @@ services:
     volumes:
       - A:\dsh-core\open-webui_data:/app/backend/data
     restart: unless-stopped
+
+  # --- PIPELINE 2 : RECHERCHE WEB & SCRAPING (SEARXNG + CRAWL4AI) ---
+
+  # SEARXNG (Méta-moteur de recherche gratuit avec API JSON activée)
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: dsh-searxng
+    ports:
+      - "8088:8080"
+    environment:
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-dsh-searxng-local-secret}
+      - SEARXNG_BASE_URL=http://localhost:8088/
+    volumes:
+      - A:\dsh-core\config\searxng:/etc/searxng:rw
+    restart: unless-stopped
+
+  # CRAWL4AI (Extraction web propre en Markdown avec Playwright/Chromium)
+  crawl4ai:
+    image: unclecode/crawl4ai:latest
+    container_name: dsh-crawl4ai
+    ports:
+      - "11235:11235"
+    shm_size: 2g
+    environment:
+      - MAX_CONCURRENT_TASKS=3
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-dsh-crawl4ai-local-token}
+      - GUNICORN_BIND=0.0.0.0:11235
+    restart: unless-stopped
+
+  # DOCKGE (Pilotage visuel des stacks Docker en 1 clic sur :5001)
+  dockge:
+    image: louislam/dockge:1
+    container_name: dsh-dockge
+    ports:
+      - "5001:5001"
+    environment:
+      - DOCKGE_STACKS_DIR=/opt/stacks
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - A:\dsh-core\dockge_data:/app/data
+      - A:\dsh-core:/opt/stacks/dsh-core
+    restart: unless-stopped

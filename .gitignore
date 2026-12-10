@@ -65,3 +65,6 @@ Sans titre.base
 config/litellm/.generated_config.yaml
 
 config/litellm/.active_tile.json
+
+# Données locales Dockge (DB SQLite interne)
+dockge_data/

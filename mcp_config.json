@@ -1,11 +1,19 @@
-﻿{
+{
   "mcpServers": {
     "dsh-memory-4d": {
       "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
       "args": ["A:\\dsh-core\\mcp_memory_4d.py"],
       "env": {
-        "OBSIDIAN_VAULT_ROOT": "A:\\obsidian",
+        "OBSIDIAN_VAULT_PATH": "A:\\obsidian\\dsh-vault",
         "QDRANT_URL": "http://localhost:6333"
+      }
+    },
+    "dsh-search-crawl": {
+      "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
+      "args": ["A:\\dsh-core\\mcp_search_crawl.py"],
+      "env": {
+        "SEARXNG_URL": "http://localhost:8088",
+        "CRAWL4AI_URL": "http://localhost:11235"
       }
     },
     "dsh-skills": {
