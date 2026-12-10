@@ -152,7 +152,7 @@ model_list:
       trial: true
       matrix_label: "GLM-5.3 (Cloud)"
 
-  # --- role-vision : MiMo-V2.6-Pro -------------------------------------------
+  # --- role-vision : MiMo-V2.6-Pro (QA visuelle) & role-vision-fast (Qwen4) ---
   - model_name: role-vision
     litellm_params:
       model: os.environ/LITELLM_VISION_MODEL
@@ -161,6 +161,17 @@ model_list:
     model_info:
       tier: high
       matrix_label: "MiMo-V2.6-Pro"
+
+  - model_name: role-vision-fast
+    litellm_params:
+      model: os.environ/LITELLM_FAST_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+      max_tokens: 8192
+    model_info:
+      tier: medium
+      trial: true
+      matrix_label: "Qwen4-35B-A3B (Vision utilitaire rapide ~0,06 $/M)"
 
   # --- role-fast & role-router (Cloud) : Qwen4-35B-A3B [Essai] <= 32K --------
   - model_name: role-fast
@@ -403,6 +414,8 @@ litellm_settings:
     - role-review:
         - role-planner
         - role-architect
+    - role-vision-fast:
+        - role-vision
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

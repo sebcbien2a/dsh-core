@@ -1,0 +1,17 @@
+# Dépendances optionnelles pour le mode --mode local (venv dédié recommandé hors .venv-v3)
+# Installation isolée suggérée sur ROG Flow ou Station EPYC :
+#   python -m venv .venv-vision-v2
+#   .venv-vision-v2\Scripts\pip install -r src\vision_v2\requirements-local.txt
+#
+# Note ROG Flow (RTX 4070 8 Go / budget <= 6 Go VRAM) :
+# - PyMuPDF est déjà inclus dans .venv-v3 (0 Mo VRAM).
+# - Docling et PaddleOCR-VL-1.8 doivent être installés uniquement dans un venv isolé
+#   afin d'éviter tout conflit de versions numpy/torch/protobuf avec dsh-core.
+pymupdf>=1.26.0
+pillow>=10.0.0
+httpx>=0.27.0
+pydantic>=2.7.0
+docling>=2.15.0
+# Décommenter sur Station EPYC / GPU dédié :
+# paddlepaddle-gpu>=3.0.0
+# paddleocr>=3.0.0

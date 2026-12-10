@@ -142,3 +142,5 @@ litellm_settings:
     - role-review:
         - role-planner
         - role-architect
+    - role-vision-fast:
+        - role-vision
