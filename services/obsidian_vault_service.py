@@ -1070,6 +1070,7 @@ DEFAULT_RAG_EXCLUDED_PATHS: tuple[str, ...] = (
     "08-ressources/commercial/06_tableaux_commissions",
     "08-ressources/commercial/07_tableaux_encours_clients_black",
     "08-ressources/commercial/08_rib_clients_fournisseurs",
+    "08-ressources/clients/RIB",
     "_system",
     ".obsidian",
     ".trash",
@@ -1088,6 +1089,10 @@ def is_rag_excluded(
     if not norm:
         return True
     parts = norm.split("/")
+    # Strictly exclude any directory whose name contains 'rib' (case-insensitive)
+    dir_parts = parts[:-1]
+    if any("rib" in d for d in dir_parts):
+        return True
     for excl in excluded_paths:
         excl_norm = excl.replace("\\", "/").strip("/").lower()
         if not excl_norm:

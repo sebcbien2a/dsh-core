@@ -85,6 +85,8 @@ def test_rag_exclusions_block_confidential_commercial_dirs_and_binaries(tmp_path
         "08-ressources/commercial/06_tableaux_commissions/secret.md": "# Commissions confidentiel",
         "08-ressources/commercial/07_tableaux_encours_clients_black/black.md": "# Encours black",
         "08-ressources/commercial/08_rib_clients_fournisseurs/rib.md": "# RIB",
+        "08-ressources/clients/RIB/iban_client.md": "# IBAN client confidentiel",
+        "07-compta/Mes_RIB_Banques/compte.md": "# RIB banque",
         "_system/schema.md": "# Internal system",
     }
     for rel, content in files.items():
@@ -94,6 +96,8 @@ def test_rag_exclusions_block_confidential_commercial_dirs_and_binaries(tmp_path
 
     assert is_rag_excluded("08-ressources/commercial/06_tableaux_commissions/secret.md")
     assert is_rag_excluded("08-ressources/commercial/07_tableaux_encours_clients_black/black.md")
+    assert is_rag_excluded("08-ressources/clients/RIB/iban_client.md")
+    assert is_rag_excluded("07-compta/Mes_RIB_Banques/compte.md")
     assert not is_rag_excluded("06-journal/ETAT_APD_COMPTA.md")
 
     eligible = [rel for rel, _ in iter_vault_rag_files(vault, include_vault_root=True)]
