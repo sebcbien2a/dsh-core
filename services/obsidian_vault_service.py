@@ -1066,6 +1066,77 @@ def chunk_by_heading(
     return chunks
 
 
+DEFAULT_RAG_EXCLUDED_PATHS: tuple[str, ...] = (
+    "08-ressources/commercial/06_tableaux_commissions",
+    "08-ressources/commercial/07_tableaux_encours_clients_black",
+    "08-ressources/commercial/08_rib_clients_fournisseurs",
+    "_system",
+    ".obsidian",
+    ".trash",
+)
+
+DEFAULT_RAG_ALLOWED_SUFFIXES: tuple[str, ...] = (".md",)
+DEFAULT_RAG_MAX_FILE_BYTES: int = 512_000
+
+
+def is_rag_excluded(
+    rel_posix: str,
+    excluded_paths: tuple[str, ...] = DEFAULT_RAG_EXCLUDED_PATHS,
+) -> bool:
+    """Return True if ``rel_posix`` falls inside a confidential or system exclusion."""
+    norm = rel_posix.replace("\\", "/").strip("/").lower()
+    if not norm:
+        return True
+    parts = norm.split("/")
+    for excl in excluded_paths:
+        excl_norm = excl.replace("\\", "/").strip("/").lower()
+        if not excl_norm:
+            continue
+        if norm == excl_norm or norm.startswith(excl_norm + "/") or excl_norm in parts:
+            return True
+    return False
+
+
+def iter_vault_rag_files(
+    vault_root: Path,
+    *,
+    include_vault_root: bool = False,
+    excluded_paths: tuple[str, ...] = DEFAULT_RAG_EXCLUDED_PATHS,
+    allowed_suffixes: tuple[str, ...] = DEFAULT_RAG_ALLOWED_SUFFIXES,
+    max_file_bytes: int = DEFAULT_RAG_MAX_FILE_BYTES,
+) -> list[tuple[str, Path]]:
+    """Return sorted ``(relative_posix, path)`` Markdown files eligible for RAG sync.
+
+    - When ``include_vault_root`` is False (legacy default), scans ``03-rag/``.
+    - When ``include_vault_root`` is True, scans the full vault root
+      (``A:\\obsidian\\dsh-vault``) while strictly excluding confidential
+      commercial directories (commissions, encours_clients_black, rib),
+      system folders, Google Drive ``.gdoc`` stubs, and heavy non-text binaries.
+    """
+    base = vault_root if include_vault_root else (vault_root / "03-rag")
+    if not base.exists():
+        return []
+    suffixes = {s.lower() for s in allowed_suffixes}
+    eligible: list[tuple[str, Path]] = []
+    for path in sorted(base.rglob("*"), key=lambda p: p.as_posix()):
+        if not path.is_file():
+            continue
+        # Reject .md.gdoc Google Drive stubs and any non-allowed binary extension
+        if path.suffix.lower() not in suffixes:
+            continue
+        rel_from_vault = path.relative_to(vault_root).as_posix()
+        if include_vault_root and is_rag_excluded(rel_from_vault, excluded_paths):
+            continue
+        try:
+            if max_file_bytes > 0 and path.stat().st_size > max_file_bytes:
+                continue
+        except OSError:
+            continue
+        rel_key = rel_from_vault if include_vault_root else path.relative_to(base).as_posix()
+        eligible.append((rel_key, path))
+    return eligible
+
+
 def rag_sync(
     root: str | os.PathLike[str] | None = None,
     *,
@@ -1074,8 +1145,16 @@ def rag_sync(
     max_chars: int = DEFAULT_MAX_CHARS,
     overlap: float = DEFAULT_OVERLAP,
     embedder: Callable[[str], list[float]] | None = None,
+    batch_embedder: Callable[[list[str]], list[list[float]]] | None = None,
+    include_vault_root: bool = False,
+    excluded_paths: tuple[str, ...] = DEFAULT_RAG_EXCLUDED_PATHS,
+    max_file_bytes: int = DEFAULT_RAG_MAX_FILE_BYTES,
 ) -> RagSyncReport:
-    """Chunk ``03-rag/`` Markdown files and upsert them into ``client``.
+    """Chunk Markdown files and upsert them into ``client``.
+
+    By default scans ``03-rag/``; when ``include_vault_root=True``, scans the
+    unified vault root (``A:\\obsidian\\dsh-vault``) while strictly excluding
+    confidential directories and heavy non-text binaries.
 
     Idempotence is hash-based: a file whose SHA-256 is unchanged since the last
     pass is skipped entirely (no client call at all). Changed files are
@@ -1089,7 +1168,6 @@ def rag_sync(
     embed = embedder or hash_embed
 
     tree = ensure_vault_tree(root)
-    rag_root = tree.rag_dir()
     manifest_path = tree.manifest_file()
     manifest = _load_manifest(manifest_path)
 
@@ -1102,8 +1180,13 @@ def rag_sync(
     traces: list[str] = []
     seen: set[str] = set()
 
-    for path in sorted(rag_root.rglob("*.md"), key=lambda p: p.as_posix()):
-        relative = path.relative_to(rag_root).as_posix()
+    targets = iter_vault_rag_files(
+        tree.root,
+        include_vault_root=include_vault_root,
+        excluded_paths=excluded_paths,
+        max_file_bytes=max_file_bytes,
+    )
+    for relative, path in targets:
         seen.add(relative)
         files_scanned += 1
         digest = hash_file(path)
@@ -1113,14 +1196,18 @@ def rag_sync(
             traces.append(f"skipped:{relative}")
             continue
 
-        text = path.read_text(encoding="utf-8-sig")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
         chunks = chunk_by_heading(
             text, max_chars=max_chars, overlap=overlap, source=relative
         )
+        if batch_embedder is not None and chunks:
+            chunk_vectors = batch_embedder([c.text for c in chunks])
+        else:
+            chunk_vectors = [embed(c.text) for c in chunks]
         points = [
             VectorPoint(
                 id=chunk_id(relative, chunk),
-                vector=embed(chunk.text),
+                vector=vec,
                 payload={
                     "source": relative,
                     "heading": chunk.heading,
@@ -1130,13 +1217,13 @@ def rag_sync(
                     "sha256": chunk.sha256,
                 },
             )
-            for chunk in chunks
+            for chunk, vec in zip(chunks, chunk_vectors)
         ]
         new_ids = [point.id for point in points]
         stale_ids = [
-            chunk_id
-            for chunk_id in (entry or {}).get("chunk_ids", [])
-            if chunk_id not in new_ids
+            cid
+            for cid in (entry or {}).get("chunk_ids", [])
+            if cid not in new_ids
         ]
         if stale_ids:
             client.delete(collection, stale_ids)

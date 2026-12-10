@@ -230,6 +230,29 @@ model_list:
       tier: medium
       matrix_label: "OpenRouter Long Context (Cloud)"
 
+  # --- role-embed (BGE-M3 1024d — Cloud OpenRouter identique au BGE-M3 local) -
+  - model_name: role-embed
+    litellm_params:
+      model: os.environ/LITELLM_EMBED_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      mode: embedding
+      tier: medium
+      dimensions: 1024
+      matrix_label: "BGE-M3 (OpenRouter, 1024d)"
+
+  - model_name: role-embed-cloud
+    litellm_params:
+      model: os.environ/LITELLM_EMBED_CLOUD_MODEL
+      api_key: os.environ/OPENROUTER_API_KEY
+      api_base: https://openrouter.ai/api/v1
+    model_info:
+      mode: embedding
+      tier: medium
+      dimensions: 1024
+      matrix_label: "BGE-M3 Cloud (OpenRouter, 1024d — fallback identique BGE-M3 local)"
+
   # --- Slots auxiliaires Hermes Agent (auxiliary.*) --------------------------
   # role-aux-nano : micro-tâches sans thinking (title, approval, monitor, voice_chat)
   - model_name: role-aux-nano
@@ -367,6 +390,8 @@ litellm_settings:
     - role-rag:
         - role-rag-cloud
         - role-planner
+    - role-embed:
+        - role-embed-cloud
     - role-aux-nano:
         - role-aux-nano-cloud
         - role-fast-cloud

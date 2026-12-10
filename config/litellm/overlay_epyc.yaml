@@ -77,9 +77,12 @@ model_list:
       model: os.environ/LITELLM_EMBED_LOCAL_MODEL
       api_base: os.environ/OLLAMA_API_BASE
     model_info:
+      mode: embedding
       tier: local_sovereign
       gpu_slot: 0
-      matrix_label: "BGE-M3 (GPU 0)"
+      dimensions: 1024
+      cloud_fallback: role-embed-cloud
+      matrix_label: "BGE-M3 (GPU 0, 1024d, fallback Cloud BGE-M3 identique)"
 
   - model_name: role-rerank
     litellm_params:
@@ -172,6 +175,8 @@ litellm_settings:
     - role-rag:
         - role-rag-cloud
         - role-planner-cloud
+    - role-embed:
+        - role-embed-cloud
     - role-aux-nano:
         - role-aux-nano-cloud
         - role-fast-cloud
