@@ -236,3 +236,40 @@ auxiliary:
       model: role-architect-vision
     extra_body:
       reasoning_effort: none
+
+# Passerelle LiteLLM locale GitOps (:4000) — zéro secret en dur (clé via .env LITELLM_MASTER_KEY)
+providers:
+  litellm:
+    name: litellm
+    base_url: http://localhost:4000/v1
+    key_env: LITELLM_MASTER_KEY
+    model: role-planner
+    discover_models: true
+    models:
+      role-architect: {}
+      role-planner: {}
+      role-coder: {}
+      role-vision: {}
+      role-vision-fast: {}
+      role-fast: {}
+      role-router: {}
+      role-rag: {}
+      role-embed: {}
+      role-aux-nano: {}
+      role-aux-mid: {}
+      role-aux-compression: {}
+      role-review: {}
+
+# Serveur MCP DSH-Core unifié (Pipelines 1 Mémoriel 4D + 2 SearXNG/Crawl4AI + 3 Vision v2 hybride)
+mcp_servers:
+  dsh-core:
+    command: A:\dsh-core\.venv-v3\Scripts\python.exe
+    args:
+      - A:\dsh-core\mcp_dsh_core.py
+    env:
+      OBSIDIAN_VAULT_PATH: A:\obsidian\dsh-vault
+      QDRANT_URL: http://localhost:6333
+      NEO4J_URI: bolt://localhost:7687
+      LITELLM_API_BASE: http://localhost:4000/v1
+      SEARXNG_URL: http://localhost:8088
+      CRAWL4AI_URL: http://localhost:11235

@@ -1,5 +1,17 @@
 {
   "mcpServers": {
+    "dsh-core": {
+      "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
+      "args": ["A:\\dsh-core\\mcp_dsh_core.py"],
+      "env": {
+        "OBSIDIAN_VAULT_PATH": "A:\\obsidian\\dsh-vault",
+        "QDRANT_URL": "http://localhost:6333",
+        "NEO4J_URI": "bolt://localhost:7687",
+        "LITELLM_API_BASE": "http://localhost:4000/v1",
+        "SEARXNG_URL": "http://localhost:8088",
+        "CRAWL4AI_URL": "http://localhost:11235"
+      }
+    },
     "dsh-memory-4d": {
       "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
       "args": ["A:\\dsh-core\\mcp_memory_4d.py"],
@@ -14,6 +26,13 @@
       "env": {
         "SEARXNG_URL": "http://localhost:8088",
         "CRAWL4AI_URL": "http://localhost:11235"
+      }
+    },
+    "dsh-vision-v2": {
+      "command": "A:\\dsh-core\\.venv-v3\\Scripts\\python.exe",
+      "args": ["A:\\dsh-core\\mcp_vision_v2.py"],
+      "env": {
+        "LITELLM_API_BASE": "http://localhost:4000/v1"
       }
     },
     "dsh-skills": {
